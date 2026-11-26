@@ -61,6 +61,12 @@ if(NOT Slicer_USE_SYSTEM_QT)
         designer:webengineview
         )
     endif()
+    if("Svg" IN_LIST Slicer_REQUIRED_QT_MODULES)
+      # SVG icons (QIcon of a .svg file) at any size
+      list(APPEND SlicerBlockInstallQtPlugins_subdirectories
+        iconengines:svg
+        )
+    endif()
     if(APPLE)
       list(APPEND SlicerBlockInstallQtPlugins_subdirectories
         platforms:cocoa
