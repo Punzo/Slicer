@@ -3140,7 +3140,7 @@ void qSlicerMarkupsModuleWidget::populateMeasurementSettingsTable()
 
     QWidget* layoutObject = new QWidget();
     QHBoxLayout* hLayout = new QHBoxLayout();
-    hLayout->setMargin(0);
+    hLayout->setContentsMargins(0, 0, 0, 0);
     hLayout->setAlignment(Qt::AlignCenter);
     hLayout->addWidget(enabledCheckbox);
     layoutObject->setLayout(hLayout);

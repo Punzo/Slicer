@@ -41,12 +41,9 @@
 #include "qSlicerSubjectHierarchyMarkupsPlugin.h"
 
 // Markups module includes
-#include "qSlicerAnnotationsReader.h"
 #include "qSlicerMainWindow.h"
 #include "qSlicerMarkupsModule.h"
 #include "qSlicerMarkupsModuleWidget.h"
-#include "qSlicerMarkupsReader.h"
-#include "qSlicerMarkupsWriter.h"
 #include "qSlicerMarkupsMeasurementsWidget.h"
 
 // Markups nodes includes
