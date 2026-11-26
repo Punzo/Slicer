@@ -31,9 +31,19 @@ if(NOT "${QT_PLUGINS_DIR}" STREQUAL "")
     set(qt_plugins_dir "${QT_PLUGINS_DIR}/${plugins_subdirectory}")
     file(GLOB plugin_candidates "${qt_plugins_dir}/${plugins_pattern}*${CMAKE_SHARED_LIBRARY_SUFFIX}")
     foreach(p ${plugin_candidates})
-      if(NOT p MATCHES "(_debug|d[0-9])${CMAKE_SHARED_LIBRARY_SUFFIX}$")
-        list(APPEND qt_plugins ${p})
+      if(p MATCHES "(_debug|d[0-9])${CMAKE_SHARED_LIBRARY_SUFFIX}$")
+        continue()
       endif()
+      # Windows: the debug plugins of Qt are named after the release ones with
+      # a "d" (e.g. qwindowsd.dll and qwindows.dll); they load the debug Qt
+      # libraries, which are not packaged
+      if(WIN32 AND p MATCHES "d${CMAKE_SHARED_LIBRARY_SUFFIX}$")
+        string(REGEX REPLACE "d${CMAKE_SHARED_LIBRARY_SUFFIX}$" "${CMAKE_SHARED_LIBRARY_SUFFIX}" _release_plugin "${p}")
+        if(EXISTS "${_release_plugin}")
+          continue()
+        endif()
+      endif()
+      list(APPEND qt_plugins ${p})
     endforeach()
 
     foreach(qpi ${qt_plugins})
