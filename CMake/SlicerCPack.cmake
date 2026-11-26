@@ -49,7 +49,9 @@ if(NOT Slicer_USE_SYSTEM_QT)
     audio
     imageformats
     printsupport
-    sqldrivers
+    # SQLite only (DICOM database): the other drivers load client libraries
+    # (PostgreSQL, ODBC, Mimer, ...) that are not packaged
+    sqldrivers:sqlite
     )
     if(Slicer_REQUIRED_QT_VERSION VERSION_GREATER_EQUAL "6")
       list(APPEND SlicerBlockInstallQtPlugins_subdirectories
@@ -59,6 +61,12 @@ if(NOT Slicer_USE_SYSTEM_QT)
     if(Slicer_BUILD_WEBENGINE_SUPPORT)
       list(APPEND SlicerBlockInstallQtPlugins_subdirectories
         designer:webengineview
+        )
+    endif()
+    if("Svg" IN_LIST Slicer_REQUIRED_QT_MODULES)
+      # SVG icons (QIcon of a .svg file) at any size
+      list(APPEND SlicerBlockInstallQtPlugins_subdirectories
+        iconengines:svg
         )
     endif()
     if(APPLE)
