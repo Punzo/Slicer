@@ -271,7 +271,7 @@ void qSlicerMarkupsMeasurementsWidgetPrivate::createMarkupsPushButtons()
 
     QObject::connect(markupCreatePushButton, SIGNAL(clicked()), mapper, SLOT(map()));
     mapper->setMapping(markupCreatePushButton, markupsNode->GetClassName());
-    QObject::connect(mapper, SIGNAL(mapped(const QString&)), q, SLOT(onCreateMarkupByClass(const QString&)));
+    QObject::connect(mapper, SIGNAL(mappedString(const QString&)), q, SLOT(onCreateMarkupByClass(const QString&)));
     ++markupIndex;
   }
 
