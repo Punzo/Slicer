@@ -85,9 +85,12 @@ set(QT_INSTALL_LIB_DIR ${Slicer_INSTALL_LIB_DIR})
       STRIP
       )
 
-    # ICU libraries (not part of all the Qt builds, e.g. Qt 6.11)
+    # ICU libraries (only those of the Qt build: e.g. no "le" and "lx" in
+    # Qt 6.11; the installation may have only the versioned files, e.g.
+    # libicuuc.so.73, which are installed)
     foreach(iculib IN ITEMS data i18n io le lx test tu uc)
-      if(NOT EXISTS ${qt_root_dir}/lib/libicu${iculib}.so)
+      file(GLOB _icu_files "${qt_root_dir}/lib/libicu${iculib}.so*")
+      if(NOT _icu_files)
         continue()
       endif()
       slicerInstallLibrary(FILE ${qt_root_dir}/lib/libicu${iculib}.so
