@@ -587,6 +587,11 @@ void qMRMLLayoutManagerPrivate::onSceneAboutToBeClosedEvent()
   }
   // remove the layout during closing.
   q->clearLayout();
+  // Forget the layout description as well: when the scene is closed or loaded,
+  // the layout is set up again even if it has the same description (the layout
+  // manager skips a layout with the same content as the current one, which
+  // would leave the views without a layout).
+  q->setLayout(QDomDocument());
 }
 
 //------------------------------------------------------------------------------
