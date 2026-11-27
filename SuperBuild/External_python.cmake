@@ -137,6 +137,17 @@ if((NOT DEFINED PYTHON_INCLUDE_DIR
       )
   endif()
 
+  if(WIN32)
+    # Disable the "_testcapi" test module: part of it uses the limited API and
+    # links python3.lib, which the build does not order before it. With
+    # parallel generators (e.g. Ninja) the link can fail with
+    # "LNK1104: cannot open file 'python3.lib'". The module is only used by
+    # the test suite of Python.
+    list(APPEND EXTERNAL_PROJECT_OPTIONAL_CMAKE_CACHE_ARGS
+      -DENABLE_TESTCAPI:BOOL=OFF
+      )
+  endif()
+
   ExternalProject_SetIfNotDefined(
     Slicer_${proj}_GIT_REPOSITORY
     "${EP_GIT_PROTOCOL}://github.com/python-cmake-buildsystem/python-cmake-buildsystem.git"

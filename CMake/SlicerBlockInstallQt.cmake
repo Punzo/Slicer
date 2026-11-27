@@ -85,8 +85,11 @@ set(QT_INSTALL_LIB_DIR ${Slicer_INSTALL_LIB_DIR})
       STRIP
       )
 
-    # ICU libraries
+    # ICU libraries (not part of all the Qt builds, e.g. Qt 6.11)
     foreach(iculib IN ITEMS data i18n io le lx test tu uc)
+      if(NOT EXISTS ${qt_root_dir}/lib/libicu${iculib}.so)
+        continue()
+      endif()
       slicerInstallLibrary(FILE ${qt_root_dir}/lib/libicu${iculib}.so
         DESTINATION ${QT_INSTALL_LIB_DIR} COMPONENT Runtime
         STRIP
@@ -137,11 +140,14 @@ set(QT_INSTALL_LIB_DIR ${Slicer_INSTALL_LIB_DIR})
       endif()
     endforeach()
 
-    # Install resources directory
+    # Install resources directory (Qt WebEngine: absent from Qt installations
+    # without it)
     set(resources_dir "${qt_root_dir}/resources")
-    install(DIRECTORY ${resources_dir}
-      DESTINATION ${Slicer_INSTALL_ROOT} COMPONENT Runtime
-      )
+    if(EXISTS ${resources_dir})
+      install(DIRECTORY ${resources_dir}
+        DESTINATION ${Slicer_INSTALL_ROOT} COMPONENT Runtime
+        )
+    endif()
 
     # Install webengine translations
     if("Qt${CTK_QT_VERSION}::WebEngine" IN_LIST QT_LIBRARIES)
