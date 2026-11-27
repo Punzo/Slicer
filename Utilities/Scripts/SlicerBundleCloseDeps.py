@@ -326,12 +326,19 @@ def close_deps(app, search_dirs, lib_subdir, ignored=()):
             if is_system(ref):
                 continue
             source = resolve(ref, binary_dir, rpaths, search_dirs, exe_dir)
-            if source is None or inside_bundle(source):
+            # A bare install name (for example "libPythonQt.dylib") is not
+            # searched in the run-paths by dyld: it must be rewritten to @rpath
+            # also when the library is already in the bundle.
+            bare = not ref.startswith("@") and not ref.startswith("/")
+            if source is None or (inside_bundle(source) and not bare):
                 # Unresolvable (leave as-is) or already internal (resolves via
                 # the application's @loader_path/.. run-path).
                 continue
             name = os.path.basename(source)
-            target = embedded[name] if name in embedded else embed(source)
+            if inside_bundle(source):
+                target = os.path.normpath(source)
+            else:
+                target = embedded[name] if name in embedded else embed(source)
             if is_ignored(target, ignored) and target not in ignored_redirects_warned:
                 print("SlicerBundleCloseDeps: warning: redirecting a dependency to "
                       "ignored library %s; its LC_ID_DYLIB is not reset, so dyld "
