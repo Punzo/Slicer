@@ -85,6 +85,20 @@ set(QT_INSTALL_LIB_DIR ${Slicer_INSTALL_LIB_DIR})
       STRIP
       )
 
+    # Libraries of the packaged Qt tools that the application itself does not
+    # load (Qt 6): the Qt Designer of SlicerDesigner (DesignerComponents) and
+    # the translation tools lupdate and lrelease (Qml)
+    if(CTK_QT_VERSION VERSION_EQUAL "6")
+      if(Slicer_BUILD_QT_DESIGNER_PLUGINS)
+        find_package(Qt6 REQUIRED COMPONENTS DesignerComponentsPrivate)
+        list(APPEND QT_LIBRARIES "Qt6::DesignerComponentsPrivate")
+      endif()
+      if(Slicer_BUILD_I18N_SUPPORT AND NOT "Qt6::Qml" IN_LIST QT_LIBRARIES)
+        find_package(Qt6 REQUIRED COMPONENTS Qml)
+        list(APPEND QT_LIBRARIES "Qt6::Qml")
+      endif()
+    endif()
+
     # ICU libraries (only those of the Qt build: e.g. no "le" and "lx" in
     # Qt 6.11; the installation may have only the versioned files, e.g.
     # libicuuc.so.73, which are installed)
@@ -194,6 +208,12 @@ set(QT_INSTALL_LIB_DIR ${Slicer_INSTALL_LIB_DIR})
       elseif(CTK_QT_VERSION VERSION_EQUAL "5")
         set(_args "${_args} -designercomponents")
       endif()
+    endif()
+
+    # Qt Qml: the translation tools lupdate and lrelease (Qt 6)
+    if(Slicer_BUILD_I18N_SUPPORT AND CTK_QT_VERSION VERSION_EQUAL "6"
+        AND NOT "Qt6::Qml" IN_LIST QT_LIBRARIES)
+      set(_args "${_args} -qml")
     endif()
 
     set(executable "${Slicer_MAIN_PROJECT_APPLICATION_NAME}App-real.exe")
