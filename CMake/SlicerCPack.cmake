@@ -49,7 +49,9 @@ if(NOT Slicer_USE_SYSTEM_QT)
     audio
     imageformats
     printsupport
-    sqldrivers
+    # SQLite only (DICOM database): the other drivers load client libraries
+    # (PostgreSQL, ODBC, Mimer, ...) that are not packaged
+    sqldrivers:sqlite
     )
     if(Slicer_REQUIRED_QT_VERSION VERSION_GREATER_EQUAL "6")
       list(APPEND SlicerBlockInstallQtPlugins_subdirectories
