@@ -253,6 +253,7 @@ def close_deps(app, search_dirs, lib_subdir, ignored=()):
     copied = []
     ignored_redirects_warned = set()
     seen = set()
+    unresolved_bare = []    # (binary, bare install name) not found by resolve()
 
     def embed(source):
         """Copy an external library (or its whole framework) into the bundle and
@@ -330,6 +331,10 @@ def close_deps(app, search_dirs, lib_subdir, ignored=()):
             # searched in the run-paths by dyld: it must be rewritten to @rpath
             # also when the library is already in the bundle.
             bare = not ref.startswith("@") and not ref.startswith("/")
+            if source is None and bare:
+                # resolved below by name, if a library of that name is embedded
+                unresolved_bare.append((current, ref))
+                continue
             if source is None or (inside_bundle(source) and not bare):
                 # Unresolvable (leave as-is) or already internal (resolves via
                 # the application's @loader_path/.. run-path).
@@ -348,6 +353,15 @@ def close_deps(app, search_dirs, lib_subdir, ignored=()):
             if new_ref != ref:
                 changes.setdefault(current, []).append((ref, new_ref))
 
+    # A bare name not found from the binary that loads it (for example
+    # "libPythonQt.dylib", loaded by the CTK libraries) names the library of
+    # that name embedded in the bundle, if any.
+    for current, ref in unresolved_bare:
+        target = embedded.get(os.path.basename(ref))
+        if target is not None:
+            changes.setdefault(current, []).append(
+                (ref, "@rpath/" + os.path.relpath(target, contents)))
+
     # Apply every install_name_tool rewrite in parallel.
     def apply(path):
         args = []
@@ -356,19 +370,65 @@ def close_deps(app, search_dirs, lib_subdir, ignored=()):
         for old_ref, new_ref in changes.get(path, []):
             args += ["-change", old_ref, new_ref]
         if not args:
-            return
-        subprocess.run(["install_name_tool"] + args + [path],
-                       capture_output=True, check=False)
+            return None
+        result = subprocess.run(["install_name_tool"] + args + [path],
+                                capture_output=True, text=True, check=False)
+        # install_name_tool refuses every change of the call when the new load
+        # commands do not fit in the header padding (link with
+        # -headerpad_max_install_names): the binary would keep its old names.
+        if result.returncode != 0:
+            return (path, result.stderr.strip())
+        return None
 
     targets = set(id_resets) | set(changes)
     with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
-        list(executor.map(apply, targets))
+        failures = [failure for failure in executor.map(apply, targets) if failure]
 
     print("SlicerBundleCloseDeps: embedded %d libraries, rewrote %d files, reset %d ids"
           % (len(set(copied)), len(changes), len(id_resets)))
     for base in sorted(set(copied)):
         print("  embedded:", base)
-    return True
+    for path, error in sorted(failures):
+        print("SlicerBundleCloseDeps: error: install_name_tool failed for %s: %s"
+              % (path, error), file=sys.stderr)
+    if failures:
+        return False
+    return verify_closed(app, ignored)
+
+
+def verify_closed(app, ignored=()):
+    """Check that no Mach-O of the bundle still loads a library by a bare name
+    or by an absolute path outside the bundle (dyld would not find it on
+    another machine).
+    """
+    contents_real = os.path.realpath(os.path.join(app, "Contents"))
+    machos = []
+    for directory, _dirs, files in os.walk(app):
+        for name in files:
+            path = os.path.join(directory, name)
+            if is_macho(path) and not is_ignored(path, ignored):
+                machos.append(path)
+
+    def open_references(path):
+        loads, _rpaths, _install_id = scan(path)
+        found = []
+        for ref in loads:
+            if is_system(ref) or ref.startswith("@"):
+                continue
+            if ref.startswith("/") and os.path.realpath(ref).startswith(contents_real):
+                continue
+            found.append(ref)
+        return path, found
+
+    with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
+        results = list(executor.map(open_references, machos))
+    failed = False
+    for path, refs in sorted(results):
+        for ref in refs:
+            print(f"SlicerBundleCloseDeps: error: {path} still loads {ref}",
+                  file=sys.stderr)
+            failed = True
+    return not failed
 
 
 def fix_executable_rpaths(app, ignored=()):
