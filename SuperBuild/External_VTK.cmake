@@ -165,9 +165,10 @@ if((NOT DEFINED VTK_DIR OR NOT DEFINED VTK_SOURCE_DIR) AND NOT Slicer_USE_SYSTEM
   elseif("${Slicer_VTK_VERSION_MAJOR}.${Slicer_VTK_VERSION_MINOR}" STREQUAL "9.6")
     # Punzo/VTK slicerastro-app: slicer-v9.6.2-2026-05-15-f49a1dbaf with the OpenXR fixes for
     # Linux (EGL contexts with XR_MNDX_egl_enable, session destroyed before the OpenGL context,
-    # sRGB color swapchain), until slicer/VTK has them.
+    # sRGB color swapchain) and the bare hands of XR_EXT_hand_interaction, until slicer/VTK
+    # has them.
     set(_git_repository "${EP_GIT_PROTOCOL}://github.com/Punzo/VTK.git")
-    set(_git_tag "b74348856ef54a76cc925dc3f09c5c3766d7ac57") # slicerastro-app
+    set(_git_tag "d048aef78ddb484512311f96b3e25fbc2ed6d434") # slicerastro-app
     set(vtk_dist_info_version "9.6.2")
   else()
     message(FATAL_ERROR "error: Unsupported Slicer_VTK_VERSION_MAJOR.Slicer_VTK_VERSION_MINOR: ${Slicer_VTK_VERSION_MAJOR}.${Slicer_VTK_VERSION_MINOR}")
