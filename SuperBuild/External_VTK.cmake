@@ -168,7 +168,7 @@ if((NOT DEFINED VTK_DIR OR NOT DEFINED VTK_SOURCE_DIR) AND NOT Slicer_USE_SYSTEM
     # sRGB color swapchain) and the bare hands of XR_EXT_hand_interaction, until slicer/VTK
     # has them.
     set(_git_repository "${EP_GIT_PROTOCOL}://github.com/Punzo/VTK.git")
-    set(_git_tag "d048aef78ddb484512311f96b3e25fbc2ed6d434") # slicerastro-app
+    set(_git_tag "80bded68601dae762f4a79888eb2b0f356554c19") # slicerastro-app
     set(vtk_dist_info_version "9.6.2")
   else()
     message(FATAL_ERROR "error: Unsupported Slicer_VTK_VERSION_MAJOR.Slicer_VTK_VERSION_MINOR: ${Slicer_VTK_VERSION_MAJOR}.${Slicer_VTK_VERSION_MINOR}")
