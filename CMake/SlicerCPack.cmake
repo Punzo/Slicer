@@ -58,6 +58,15 @@ if(NOT Slicer_USE_SYSTEM_QT)
         tls
         )
     endif()
+    if(Slicer_BUILD_MULTIMEDIA_SUPPORT
+        AND Slicer_REQUIRED_QT_VERSION VERSION_GREATER_EQUAL "6")
+      # Qt Multimedia backends (FFmpeg; Windows Media Foundation on Windows,
+      # AVFoundation on macOS): without them Qt Multimedia only plays sound
+      # effects and warns that no backend was found
+      list(APPEND SlicerBlockInstallQtPlugins_subdirectories
+        multimedia
+        )
+    endif()
     if(Slicer_BUILD_WEBENGINE_SUPPORT)
       list(APPEND SlicerBlockInstallQtPlugins_subdirectories
         designer:webengineview
