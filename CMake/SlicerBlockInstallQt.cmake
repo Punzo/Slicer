@@ -40,6 +40,22 @@ set(QT_INSTALL_LIB_DIR ${Slicer_INSTALL_LIB_DIR})
     endif()
   endif()
 
+  # Qt Multimedia loads Qt Concurrent, and the FFmpeg backend
+  # (plugins/multimedia) of the Qt 6 binary distributions Qt Quick
+  if(CTK_QT_VERSION VERSION_EQUAL "6" AND "Qt6::Multimedia" IN_LIST QT_LIBRARIES)
+    set(_multimedia_modules Concurrent Qml Quick)
+    if(NOT WIN32)
+      # windeployqt copies them with Qt Qml and Qt Quick
+      list(APPEND _multimedia_modules QmlMeta QmlModels QmlWorkerScript)
+    endif()
+    find_package(Qt6 REQUIRED COMPONENTS ${_multimedia_modules})
+    foreach(module IN LISTS _multimedia_modules)
+      if(NOT "Qt6::${module}" IN_LIST QT_LIBRARIES)
+        list(APPEND QT_LIBRARIES "Qt6::${module}")
+      endif()
+    endforeach()
+  endif()
+
   # Get root directory
   get_property(_filepath TARGET "Qt${CTK_QT_VERSION}::Core" PROPERTY LOCATION_RELEASE)
   get_filename_component(_dir ${_filepath} PATH)
@@ -163,6 +179,21 @@ set(QT_INSTALL_LIB_DIR ${Slicer_INSTALL_LIB_DIR})
       endif()
     endforeach()
 
+    # Qt Multimedia: the FFmpeg libraries of the FFmpeg backend, and the stubs
+    # through which they load VA-API and OpenSSL when the system has them
+    if(CTK_QT_VERSION VERSION_EQUAL "6" AND "Qt6::Multimedia" IN_LIST QT_LIBRARIES)
+      install(DIRECTORY ${qt_root_dir}/lib/
+        DESTINATION ${QT_INSTALL_LIB_DIR} COMPONENT Runtime
+        FILES_MATCHING
+          PATTERN "libav*.so*"
+          PATTERN "libsw*.so*"
+          PATTERN "libQt6FFmpegStub-*.so*"
+          PATTERN "*.debug" EXCLUDE
+          PATTERN "cmake" EXCLUDE
+          PATTERN "objects-*" EXCLUDE
+          PATTERN "pkgconfig" EXCLUDE)
+    endif()
+
     # Install resources directory (Qt WebEngine: absent from Qt installations
     # without it)
     set(resources_dir "${qt_root_dir}/resources")
@@ -273,6 +304,16 @@ set(QT_INSTALL_LIB_DIR ${Slicer_INSTALL_LIB_DIR})
       "
       COMPONENT Runtime
       )
+
+    # Qt Multimedia: the FFmpeg libraries of the FFmpeg backend (windeployqt
+    # deploys them only with the plugins)
+    if(CTK_QT_VERSION VERSION_EQUAL "6" AND "Qt6::Multimedia" IN_LIST QT_LIBRARIES)
+      file(GLOB _ffmpeg_dlls "${QT_BINARY_DIR}/av*-[0-9]*.dll" "${QT_BINARY_DIR}/sw*-[0-9]*.dll")
+      if(_ffmpeg_dlls)
+        install(FILES ${_ffmpeg_dlls}
+          DESTINATION ${Slicer_INSTALL_ROOT}/bin COMPONENT Runtime)
+      endif()
+    endif()
 
     if(CTK_QT_VERSION VERSION_EQUAL "6" AND TARGET Qt6::WebEngineCore)
       foreach(target IN ITEMS Qt6::Positioning Qt6::WebEngineCore Qt6::WebEngineWidgets)
