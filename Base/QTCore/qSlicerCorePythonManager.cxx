@@ -78,6 +78,15 @@ qSlicerCorePythonManager::qSlicerCorePythonManager(QObject* _parent)
 //-----------------------------------------------------------------------------
 qSlicerCorePythonManager::~qSlicerCorePythonManager()
 {
+  // Remove the signal receivers of PythonQt while Python is still running. A receiver is a child of the
+  // QObject whose method it calls, which may be an instance of a Python subclass of a Qt class (for example a
+  // widget of a scripted module, with a method connected to a timer). Removing the receiver sends an event to
+  // that object, which is dispatched to Python: ctkAbstractPythonManager finalizes Python before
+  // PythonQt::cleanup() removes the receivers, and the application crashed at exit.
+  if (PythonQt::self() && Py_IsInitialized())
+  {
+    PythonQt::self()->removeSignalHandlers();
+  }
   if (this->Factory)
   {
     delete this->Factory;
