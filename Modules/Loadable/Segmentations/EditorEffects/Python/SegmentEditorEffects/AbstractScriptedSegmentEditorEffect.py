@@ -104,7 +104,14 @@ class AbstractScriptedSegmentEditorEffect:
         if not imageData:
             return
         import math
-        spinbox.unitAwareProperties = spinbox.unitAwareProperties & ~(slicer.qMRMLSpinBox.MinimumValue | slicer.qMRMLSpinBox.MaximumValue | slicer.qMRMLSpinBox.Precision)
+        try:
+            properties = int(spinbox.unitAwareProperties)
+        except TypeError:
+            # Qt 6: PythonQt cannot read QFlags properties, only set them; all
+            # the properties (the default of qMRMLSpinBox)
+            properties = (slicer.qMRMLSpinBox.Prefix | slicer.qMRMLSpinBox.Suffix | slicer.qMRMLSpinBox.Precision
+                          | slicer.qMRMLSpinBox.MinimumValue | slicer.qMRMLSpinBox.MaximumValue | slicer.qMRMLSpinBox.Scaling)
+        spinbox.unitAwareProperties = properties & ~(slicer.qMRMLSpinBox.MinimumValue | slicer.qMRMLSpinBox.MaximumValue | slicer.qMRMLSpinBox.Precision)
         stepSize = 10 ** (math.floor(math.log10(min(imageData.GetSpacing()) / 10.0)))
         spinbox.minimum = stepSize
         spinbox.maximum = 10 ** (math.ceil(math.log10(max(imageData.GetSpacing()) * 100.0)))
