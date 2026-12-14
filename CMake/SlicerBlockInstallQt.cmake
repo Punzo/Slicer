@@ -192,6 +192,12 @@ set(QT_INSTALL_LIB_DIR ${Slicer_INSTALL_LIB_DIR})
           PATTERN "cmake" EXCLUDE
           PATTERN "objects-*" EXCLUDE
           PATTERN "pkgconfig" EXCLUDE)
+      # Qt 6.12: libQt6Multimedia links VA-API directly; it gets the stub too,
+      # so that the application starts on a system without VA-API
+      if(NOT APPLE)
+        install(CODE "set(SlicerQtMultimedia_LIB_DIR \"${QT_INSTALL_LIB_DIR}\")" COMPONENT Runtime)
+        install(SCRIPT "${CMAKE_CURRENT_LIST_DIR}/SlicerInstallQtMultimediaVAStub.cmake" COMPONENT Runtime)
+      endif()
     endif()
 
     # Install resources directory (Qt WebEngine: absent from Qt installations
