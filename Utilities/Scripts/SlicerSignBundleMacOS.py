@@ -13,6 +13,10 @@ individual binaries with an invalid signature, which then fault at load time.
 Signing inside-out -- every Mach-O signed on its own, deepest path first, and
 the enclosing .app signed last -- avoids that: each file is sealed
 independently and the umbrella signature seals the directory tree on top.
+Each depth is signed once the deeper ones are done. The executable of the
+.app (CFBundleExecutable) is not signed on its own: codesign signs the bundle
+for it, which requires the code next to it (the real application binary) to
+be signed already. It is signed with the .app, last.
 
 Only the ad-hoc identity ("-") is used by default, which is enough for the
 binary to load on the machine it was built for and for internal testing (users
@@ -22,6 +26,7 @@ Developer ID for distribution/notarization.
 
 import argparse
 import os
+import plistlib
 import re
 import subprocess
 import sys
@@ -67,6 +72,18 @@ def find_machos(root, ignored=()):
     return paths, skipped
 
 
+def bundle_executable(app):
+    """Return the path of the CFBundleExecutable of the .app, or None."""
+    try:
+        with open(os.path.join(app, "Contents", "Info.plist"), "rb") as handle:
+            name = plistlib.load(handle).get("CFBundleExecutable")
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return None
+    if not name:
+        return None
+    return os.path.join(app, "Contents", "MacOS", name)
+
+
 def sign(path, identity):
     result = subprocess.run(
         ["codesign", "--force", "--sign", identity, path],
@@ -79,14 +96,23 @@ def sign(path, identity):
 
 def sign_bundle(app, identity, ignored=()):
     machos, skipped = find_machos(app, ignored)
-    # Deepest paths first so nested code is sealed before its container.
-    machos.sort(key=lambda path: path.count(os.sep), reverse=True)
+    # The executable of the bundle is signed with the bundle, last.
+    executable = bundle_executable(app)
+    if executable:
+        executable = os.path.realpath(executable)
+        machos = [path for path in machos if os.path.realpath(path) != executable]
+    # Deepest paths first so nested code is sealed before its container: a
+    # depth starts once the deeper ones are done.
+    depths = {}
+    for path in machos:
+        depths.setdefault(path.count(os.sep), []).append(path)
 
     failures = []
     with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
-        for path, code, error in executor.map(lambda p: sign(p, identity), machos):
-            if code != 0:
-                failures.append((path, error))
+        for depth in sorted(depths, reverse=True):
+            for path, code, error in executor.map(lambda p: sign(p, identity), depths[depth]):
+                if code != 0:
+                    failures.append((path, error))
     print("SlicerSignBundleMacOS: signed %d Mach-O files (%d failures)"
           % (len(machos), len(failures)))
     for path, error in failures[:20]:
