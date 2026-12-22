@@ -556,7 +556,8 @@ protected:
 
   /// Remove segment by iterator. The two \sa RemoveSegment methods call this function after
   /// finding the iterator based on their different input arguments.
-  void RemoveSegment(SegmentMap::iterator segmentIt);
+  /// \param separateLabelmap Erase the segment from the binary labelmap that it shares with other segments
+  void RemoveSegment(SegmentMap::iterator segmentIt, bool separateLabelmap = true);
 
   /// Temporarily enable/disable source representation modified event.
   /// \return Old value of SourceRepresentationModifiedEnabled.

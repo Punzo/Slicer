@@ -29,7 +29,10 @@
 #include <vtkImageAccumulate.h>
 
 // STD includes
+#include <algorithm>
 #include <iostream>
+#include <string>
+#include <vector>
 
 // SegmentationCore includes
 #include "vtkSegmentation.h"
@@ -273,6 +276,136 @@ bool TestSharedLabelmapCollapse()
     }
   }
 
+  return true;
+}
+
+//----------------------------------------------------------------------------
+// Segments taken out of a shared labelmap: the other segments keep all their voxels, only the region of the segment is
+// copied, and the voxels of the shared labelmap are changed in place (it may be too large to be copied).
+bool TestSharedLabelmapErase(int scalarType)
+{
+  const std::string labelmapName = vtkSegmentationConverter::GetBinaryLabelmapRepresentationName();
+  int extent[6] = { -5, 34, 3, 32, 10, 39 };
+  const int labels[4] = { 1, 7, 200, 9 }; // the last one has no voxels
+  vtkNew<vtkOrientedImageData> labelmap;
+  labelmap->SetExtent(extent);
+  labelmap->AllocateScalars(scalarType, 1);
+  labelmap->SetOrigin(3.0, -2.0, 1.0);
+  labelmap->SetSpacing(0.5, 0.25, 2.0);
+  auto labelAt = [&](int i, int j, int k)
+  {
+    if (i >= 0 && i <= 20 && j >= 5 && j <= 9 && k >= 12 && k <= 30)
+    {
+      return (i + j + k) % 3 == 0 ? labels[0] : labels[1];
+    }
+    return (i == extent[1] && j == extent[3]) || (i == extent[0] && j == extent[2]) ? labels[2] : 0;
+  };
+  vtkNew<vtkSegmentation> segmentation;
+  segmentation->SetSourceRepresentationName(labelmapName);
+  for (int index = 0; index < 4; ++index)
+  {
+    vtkNew<vtkSegment> segment;
+    segment->SetLabelValue(labels[index]);
+    segment->AddRepresentation(labelmapName, labelmap);
+    segmentation->AddSegment(segment, "Segment" + std::to_string(index));
+  }
+
+  // Check that the labelmap has the voxels of the labels that are left
+  auto check = [&](const std::vector<int>& labelsLeft)
+  {
+    for (int k = extent[4]; k <= extent[5]; ++k)
+    {
+      for (int j = extent[2]; j <= extent[3]; ++j)
+      {
+        for (int i = extent[0]; i <= extent[1]; ++i)
+        {
+          int expected = labelAt(i, j, k);
+          expected = std::find(labelsLeft.begin(), labelsLeft.end(), expected) != labelsLeft.end() ? expected : 0;
+          if (static_cast<int>(labelmap->GetScalarComponentAsDouble(i, j, k, 0)) != expected)
+          {
+            std::cerr << "Line " << __LINE__ << " - wrong label in voxel " << i << " " << j << " " << k << ", type " << scalarType << std::endl;
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  };
+  for (int k = extent[4]; k <= extent[5]; ++k)
+  {
+    for (int j = extent[2]; j <= extent[3]; ++j)
+    {
+      for (int i = extent[0]; i <= extent[1]; ++i)
+      {
+        labelmap->SetScalarComponentFromDouble(i, j, k, 0, labelAt(i, j, k));
+      }
+    }
+  }
+  const void* voxels = labelmap->GetScalarPointer();
+
+  // Separate a segment
+  vtkSmartPointer<vtkSegment> separated = segmentation->GetSegment("Segment1");
+  segmentation->SeparateSegmentLabelmap("Segment1");
+  vtkOrientedImageData* separatedLabelmap = vtkOrientedImageData::SafeDownCast(separated->GetRepresentation(labelmapName));
+  const int separatedExtent[6] = { 0, 20, 5, 9, 12, 30 };
+  if (separatedLabelmap == labelmap || !std::equal(separatedExtent, separatedExtent + 6, separatedLabelmap->GetExtent()) || separated->GetLabelValue() != 1
+      || separatedLabelmap->GetScalarType() != scalarType || !vtkOrientedImageDataResample::DoGeometriesMatch(separatedLabelmap, labelmap)
+      || !check({ labels[0], labels[2] }))
+  {
+    std::cerr << "Line " << __LINE__ << " - failed to separate a segment, type " << scalarType << std::endl;
+    return false;
+  }
+  for (int k = 12; k <= 30; ++k)
+  {
+    for (int j = 5; j <= 9; ++j)
+    {
+      for (int i = 0; i <= 20; ++i)
+      {
+        if (static_cast<int>(separatedLabelmap->GetScalarComponentAsDouble(i, j, k, 0)) != (labelAt(i, j, k) == labels[1] ? 1 : 0))
+        {
+          std::cerr << "Line " << __LINE__ << " - wrong voxel in the separated segment, type " << scalarType << std::endl;
+          return false;
+        }
+      }
+    }
+  }
+
+  // Segment without voxels
+  vtkSmartPointer<vtkSegment> empty = segmentation->GetSegment("Segment3");
+  segmentation->SeparateSegmentLabelmap("Segment3");
+  if (!vtkOrientedImageData::SafeDownCast(empty->GetRepresentation(labelmapName))->IsEmpty() || !check({ labels[0], labels[2] }))
+  {
+    std::cerr << "Line " << __LINE__ << " - failed to separate an empty segment, type " << scalarType << std::endl;
+    return false;
+  }
+
+  // Clear a segment, then remove it
+  vtkMTimeType time = labelmap->GetMTime();
+  segmentation->ClearSegment("Segment2");
+  if (!check({ labels[0] }) || labelmap->GetMTime() <= time)
+  {
+    std::cerr << "Line " << __LINE__ << " - failed to clear a segment, type " << scalarType << std::endl;
+    return false;
+  }
+  segmentation->RemoveSegment("Segment2");
+  if (segmentation->GetNumberOfSegments() != 3 || !check({ labels[0] }) || labelmap->GetScalarPointer() != voxels)
+  {
+    std::cerr << "Line " << __LINE__ << " - failed to remove a segment, type " << scalarType << std::endl;
+    return false;
+  }
+
+  // Remove all: the labelmap is not erased segment by segment
+  vtkNew<vtkSegment> last;
+  last->SetLabelValue(labels[2]);
+  last->AddRepresentation(labelmapName, labelmap);
+  segmentation->AddSegment(last, "Last");
+  time = labelmap->GetMTime();
+  segmentation->RemoveAllSegments();
+  if (segmentation->GetNumberOfSegments() != 0 || labelmap->GetMTime() != time || !check({ labels[0] }))
+  {
+    std::cerr << "Line " << __LINE__ << " - failed to remove all the segments, type " << scalarType << std::endl;
+    return false;
+  }
   return true;
 }
 
@@ -524,6 +657,14 @@ int vtkSegmentationTest2(int vtkNotUsed(argc), char* vtkNotUsed(argv)[])
   if (!TestSharedLabelmapCollapse())
   {
     return EXIT_FAILURE;
+  }
+
+  for (int scalarType : { VTK_UNSIGNED_CHAR, VTK_SHORT, VTK_INT, VTK_FLOAT })
+  {
+    if (!TestSharedLabelmapErase(scalarType))
+    {
+      return EXIT_FAILURE;
+    }
   }
 
   if (!TestSharedLabelmapCasting())

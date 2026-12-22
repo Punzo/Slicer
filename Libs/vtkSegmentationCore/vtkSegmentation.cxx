@@ -41,6 +41,7 @@
 #include <vtkObjectFactory.h>
 #include <vtkPointData.h>
 #include <vtkPolyData.h>
+#include <vtkSMPTools.h>
 #include <vtkSingleton.h>
 #include <vtkStringArray.h>
 #include <vtkTransform.h>
@@ -51,6 +52,7 @@
 #include <algorithm>
 #include <chrono>
 #include <functional>
+#include <mutex>
 #include <sstream>
 
 // GDCM includes
@@ -60,6 +62,137 @@
 
 const int DEFAULT_LABEL_VALUE = 1;
 const int DEFAULT_SEGMENT_ID_LENGTH = 16;
+
+namespace
+{
+
+//----------------------------------------------------------------------------
+template <class T>
+void EraseLabel(vtkOrientedImageData* labelmap, int labelValue, vtkOrientedImageData* erased)
+{
+  int extent[6] = { 0, -1, 0, -1, 0, -1 };
+  labelmap->GetExtent(extent);
+  vtkIdType increments[3] = { 0, 0, 0 };
+  labelmap->GetIncrements(increments);
+  T* voxels = static_cast<T*>(labelmap->GetScalarPointer());
+  const T label = static_cast<T>(labelValue);
+  const int rowSize = extent[1] - extent[0] + 1;
+  auto getRow = [&](int j, int k) { return voxels + (j - extent[2]) * increments[1] + (k - extent[4]) * increments[2]; };
+
+  // Region of the label
+  int labelExtent[6] = { VTK_INT_MAX, VTK_INT_MIN, VTK_INT_MAX, VTK_INT_MIN, VTK_INT_MAX, VTK_INT_MIN };
+  std::mutex labelExtentMutex;
+  if (labelValue == static_cast<int>(label))
+  {
+    vtkSMPTools::For(extent[4],
+                     extent[5] + 1,
+                     [&](vtkIdType firstSlice, vtkIdType lastSlice)
+                     {
+                       int localExtent[6] = { VTK_INT_MAX, VTK_INT_MIN, VTK_INT_MAX, VTK_INT_MIN, VTK_INT_MAX, VTK_INT_MIN };
+                       for (int k = static_cast<int>(firstSlice); k < lastSlice; ++k)
+                       {
+                         for (int j = extent[2]; j <= extent[3]; ++j)
+                         {
+                           const T* row = getRow(j, k);
+                           // (counting is much faster than searching, and most of the rows do not have the label)
+                           int numberOfVoxels = 0;
+                           for (int i = 0; i < rowSize; ++i)
+                           {
+                             numberOfVoxels += (row[i] == label);
+                           }
+                           if (numberOfVoxels == 0)
+                           {
+                             continue;
+                           }
+                           int first = 0;
+                           while (row[first] != label)
+                           {
+                             ++first;
+                           }
+                           int last = rowSize - 1;
+                           while (row[last] != label)
+                           {
+                             --last;
+                           }
+                           localExtent[0] = std::min(localExtent[0], extent[0] + first);
+                           localExtent[1] = std::max(localExtent[1], extent[0] + last);
+                           localExtent[2] = std::min(localExtent[2], j);
+                           localExtent[3] = std::max(localExtent[3], j);
+                           localExtent[4] = std::min(localExtent[4], k);
+                           localExtent[5] = std::max(localExtent[5], k);
+                         }
+                       }
+                       std::lock_guard<std::mutex> lock(labelExtentMutex);
+                       for (int axis = 0; axis < 3; ++axis)
+                       {
+                         labelExtent[axis * 2] = std::min(labelExtent[axis * 2], localExtent[axis * 2]);
+                         labelExtent[axis * 2 + 1] = std::max(labelExtent[axis * 2 + 1], localExtent[axis * 2 + 1]);
+                       }
+                     });
+  }
+  if (labelExtent[0] > labelExtent[1])
+  {
+    // No voxel has the label
+    return;
+  }
+
+  if (erased)
+  {
+    erased->SetExtent(labelExtent);
+    erased->AllocateScalars(labelmap->GetScalarType(), 1);
+  }
+  const int labelRowSize = labelExtent[1] - labelExtent[0] + 1;
+  vtkSMPTools::For(labelExtent[4],
+                   labelExtent[5] + 1,
+                   [&](vtkIdType firstSlice, vtkIdType lastSlice)
+                   {
+                     for (int k = static_cast<int>(firstSlice); k < lastSlice; ++k)
+                     {
+                       for (int j = labelExtent[2]; j <= labelExtent[3]; ++j)
+                       {
+                         T* row = getRow(j, k) + (labelExtent[0] - extent[0]);
+                         if (erased)
+                         {
+                           T* output = static_cast<T*>(erased->GetScalarPointer(labelExtent[0], j, k));
+                           for (int i = 0; i < labelRowSize; ++i)
+                           {
+                             output[i] = (row[i] == label ? static_cast<T>(DEFAULT_LABEL_VALUE) : T(0));
+                           }
+                         }
+                         for (int i = 0; i < labelRowSize; ++i)
+                         {
+                           row[i] = (row[i] == label ? T(0) : row[i]);
+                         }
+                       }
+                     }
+                   });
+}
+
+//----------------------------------------------------------------------------
+// Set the voxels of a label to zero. If an image is specified as erased then the region of the label is copied there, with
+// the default label value (the image is empty if no voxel has the label).
+// Only that region is copied and the labelmap is changed in place: a large labelmap would not fit in memory twice.
+void EraseLabelFromLabelmap(vtkOrientedImageData* labelmap, int labelValue, vtkOrientedImageData* erased = nullptr)
+{
+  if (erased)
+  {
+    erased->Initialize();
+    vtkNew<vtkMatrix4x4> imageToWorld;
+    labelmap->GetImageToWorldMatrix(imageToWorld);
+    erased->SetImageToWorldMatrix(imageToWorld);
+  }
+  if (labelmap->GetNumberOfPoints() > 0 && labelmap->GetPointData()->GetScalars() && labelmap->GetNumberOfScalarComponents() == 1)
+  {
+    switch (labelmap->GetScalarType())
+    {
+      vtkTemplateMacro(EraseLabel<VTK_TT>(labelmap, labelValue, erased));
+    }
+    labelmap->GetPointData()->GetScalars()->Modified();
+  }
+  labelmap->Modified();
+}
+
+} // namespace
 
 //----------------------------------------------------------------------------
 // The segment ID randomizer singleton instance class.
@@ -703,7 +836,7 @@ void vtkSegmentation::RemoveSegment(vtkSegment* segment)
 }
 
 //---------------------------------------------------------------------------
-void vtkSegmentation::RemoveSegment(SegmentMap::iterator segmentIt)
+void vtkSegmentation::RemoveSegment(SegmentMap::iterator segmentIt, bool separateLabelmap /*=true*/)
 {
   if (segmentIt == this->Segments.end())
   {
@@ -715,7 +848,10 @@ void vtkSegmentation::RemoveSegment(SegmentMap::iterator segmentIt)
   // Remove observation of segment modified event
   segmentIt->second.GetPointer()->RemoveObservers(vtkCommand::ModifiedEvent, this->SegmentCallbackCommand);
 
-  this->SeparateSegmentLabelmap(segmentId);
+  if (separateLabelmap)
+  {
+    this->SeparateSegmentLabelmap(segmentId);
+  }
 
   // Remove segment
   this->SegmentIds.erase(std::remove(this->SegmentIds.begin(), this->SegmentIds.end(), segmentId), this->SegmentIds.end());
@@ -740,7 +876,8 @@ void vtkSegmentation::RemoveAllSegments()
   this->GetSegmentIDs(segmentIds);
   for (std::vector<std::string>::iterator segmentIt = segmentIds.begin(); segmentIt != segmentIds.end(); ++segmentIt)
   {
-    this->RemoveSegment(*segmentIt);
+    // The labelmaps are not used by any segment after this: there is no need to erase the segments from them one by one
+    this->RemoveSegment(this->Segments.find(*segmentIt), false);
   }
   this->Segments.clear();
   this->SegmentIds.clear();
@@ -1708,32 +1845,17 @@ void vtkSegmentation::SeparateSegmentLabelmap(std::string segmentId)
     return;
   }
 
-  vtkNew<vtkImageThreshold> threshold;
-  threshold->SetInputData(labelmap);
-  threshold->ThresholdBetween(segment->GetLabelValue(), segment->GetLabelValue());
-  threshold->SetOutValue(0);
-  threshold->SetInValue(DEFAULT_LABEL_VALUE);
-  threshold->Update();
-
-  vtkSmartPointer<vtkOrientedImageData> tempImage = vtkSmartPointer<vtkOrientedImageData>::New();
-  tempImage->ShallowCopy(threshold->GetOutput());
-  tempImage->CopyDirections(labelmap);
-
-  segment->AddRepresentation(vtkSegmentationConverter::GetBinaryLabelmapRepresentationName(), tempImage);
-
-  vtkNew<vtkImageThreshold> thresholdErase;
-  thresholdErase->SetInputData(labelmap);
-  thresholdErase->ThresholdBetween(segment->GetLabelValue(), segment->GetLabelValue());
-  thresholdErase->SetInValue(0);
-  thresholdErase->ReplaceOutOff();
-  thresholdErase->Update();
+  // (the segment gets its new labelmap after it is erased from the shared one)
+  vtkNew<vtkOrientedImageData> separateLabelmap;
 
   // Although the source labelmap will be modified, vtkSegmentation::onSourceRepresentationModified would unnecessarily invalidate the non-source
   // representations (because separating a labelmap into a new layer does not change the segment's shape).
   // This prevents vtkSegmentation::onSourceRepresentationModified from being called. We will later invoke events to let observers know about the change.
   bool wasSourceRepresentationModifiedEnabled = this->SetSourceRepresentationModifiedEnabled(false);
-  labelmap->ShallowCopy(thresholdErase->GetOutput());
+  EraseLabelFromLabelmap(labelmap, segment->GetLabelValue(), separateLabelmap);
   this->SetSourceRepresentationModifiedEnabled(wasSourceRepresentationModifiedEnabled);
+
+  segment->AddRepresentation(vtkSegmentationConverter::GetBinaryLabelmapRepresentationName(), separateLabelmap);
 
   segment->SetLabelValue(DEFAULT_LABEL_VALUE);
 
@@ -1770,14 +1892,7 @@ void vtkSegmentation::ClearSegment(std::string segmentId)
     vtkOrientedImageData* binaryLabelmap = vtkOrientedImageData::SafeDownCast(sourceRepresentation);
     if (binaryLabelmap)
     {
-      vtkNew<vtkImageThreshold> threshold;
-      threshold->SetInputData(binaryLabelmap);
-      threshold->ThresholdBetween(segment->GetLabelValue(), segment->GetLabelValue());
-      threshold->SetInValue(0);
-      threshold->ReplaceOutOff();
-      threshold->Update();
-      binaryLabelmap->ShallowCopy(threshold->GetOutput());
-      binaryLabelmap->Modified();
+      EraseLabelFromLabelmap(binaryLabelmap, segment->GetLabelValue());
     }
   }
   else if (sourceRepresentation)
