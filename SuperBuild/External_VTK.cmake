@@ -157,22 +157,31 @@ if((NOT DEFINED VTK_DIR OR NOT DEFINED VTK_SOURCE_DIR) AND NOT Slicer_USE_SYSTEM
       )
   endif()
 
-  ExternalProject_SetIfNotDefined(
-    Slicer_${proj}_GIT_REPOSITORY
-    "${EP_GIT_PROTOCOL}://github.com/slicer/VTK.git"
-    QUIET
-    )
-
+  set(_git_repository "${EP_GIT_PROTOCOL}://github.com/slicer/VTK.git")
   set(_git_tag)
   if("${Slicer_VTK_VERSION_MAJOR}.${Slicer_VTK_VERSION_MINOR}" STREQUAL "9.5")
     set(_git_tag "08210fbecda09bea2544dbb80777d634e1bfea25") # slicer-v9.5.2-2025-09-16-7c0494a68
     set(vtk_dist_info_version "9.5.2")
   elseif("${Slicer_VTK_VERSION_MAJOR}.${Slicer_VTK_VERSION_MINOR}" STREQUAL "9.6")
-    set(_git_tag "167845c5b6057c5be27ab200c82eca87d2e44c1c") # slicer-v9.6.2-2026-05-15-f49a1dbaf
+    # Punzo/VTK slicerastro-app: slicer-v9.6.2-2026-05-15-f49a1dbaf with the OpenXR fixes for
+    # Linux (EGL contexts with XR_MNDX_egl_enable, session destroyed before the OpenGL context,
+    # sRGB color swapchain), the bare hands of XR_EXT_hand_interaction, the gradients of
+    # vtkFixedPointVolumeRayCastMapper within the scalars of thin volumes (CPU ray casting of
+    # a cube of 5 channels or an image), and the GPU ray casting fixes (blank voxels, texture
+    # coordinates of partitions, one sample grid) with out-of-core rendering of volumes larger
+    # than the GPU memory, until slicer/VTK has them.
+    set(_git_repository "${EP_GIT_PROTOCOL}://github.com/Punzo/VTK.git")
+    set(_git_tag "6d04f684c6f7efb816c7855f652ef3fd99f4a2a9") # slicerastro-app
     set(vtk_dist_info_version "9.6.2")
   else()
     message(FATAL_ERROR "error: Unsupported Slicer_VTK_VERSION_MAJOR.Slicer_VTK_VERSION_MINOR: ${Slicer_VTK_VERSION_MAJOR}.${Slicer_VTK_VERSION_MINOR}")
   endif()
+
+  ExternalProject_SetIfNotDefined(
+    Slicer_${proj}_GIT_REPOSITORY
+    "${_git_repository}"
+    QUIET
+    )
 
   ExternalProject_SetIfNotDefined(
     Slicer_${proj}_GIT_TAG
