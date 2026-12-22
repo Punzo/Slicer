@@ -44,7 +44,6 @@
 #include <vtkCamera.h>
 #include <vtkCellArray.h>
 #include <vtkCubeSource.h>
-#include <vtkImageChangeInformation.h>
 #include <vtkImageStencilData.h>
 #include <vtkImageStencilToImage.h>
 #include <vtkNew.h>
@@ -76,6 +75,9 @@
 #include "qMRMLThreeDWidget.h"
 #include "vtkMRMLSliceLayerLogic.h"
 #include "vtkMRMLSliceLogic.h"
+
+// STD includes
+#include <algorithm>
 
 //-----------------------------------------------------------------------------
 /// Visualization objects and pipeline for each slice view for drawing cutting outline
@@ -504,10 +506,10 @@ bool qSlicerSegmentEditorScissorsEffectPrivate::updateBrushModel(qMRMLWidget* vi
     qCritical() << Q_FUNC_INFO << ": Invalid segmentationNode";
     return false;
   }
-  vtkOrientedImageData* modifierLabelmap = q->modifierLabelmap();
-  if (!modifierLabelmap)
+  vtkOrientedImageData* referenceGeometry = q->referenceGeometryImage();
+  if (!referenceGeometry)
   {
-    qCritical() << Q_FUNC_INFO << ": Invalid modifierLabelmap";
+    qCritical() << Q_FUNC_INFO << ": Invalid reference geometry";
     return false;
   }
   vtkNew<vtkMatrix4x4> segmentationToWorldMatrix;
@@ -541,8 +543,8 @@ bool qSlicerSegmentEditorScissorsEffectPrivate::updateBrushModel(qMRMLWidget* vi
     segmentationToSliceXYTransform->Concatenate(segmentationToWorldMatrix.GetPointer());
     double segmentationBounds_SliceXY[6] = { 0, -1, 0, -1, 0, -1 };
     double originalSegmentationBounds_SliceXY[6] = { 0, -1, 0, -1, 0, -1 };
-    vtkOrientedImageDataResample::TransformOrientedImageDataBounds(modifierLabelmap, segmentationToSliceXYTransform.GetPointer(), segmentationBounds_SliceXY);
-    vtkOrientedImageDataResample::TransformOrientedImageDataBounds(modifierLabelmap, segmentationToSliceXYTransform.GetPointer(), originalSegmentationBounds_SliceXY);
+    vtkOrientedImageDataResample::TransformOrientedImageDataBounds(referenceGeometry, segmentationToSliceXYTransform.GetPointer(), segmentationBounds_SliceXY);
+    vtkOrientedImageDataResample::TransformOrientedImageDataBounds(referenceGeometry, segmentationToSliceXYTransform.GetPointer(), originalSegmentationBounds_SliceXY);
     // Extend bounds by half slice to make sure the boundaries are included
     int sliceCutMode = this->ConvertSliceCutModeFromString(q->parameter("SliceCutMode"));
     switch (sliceCutMode)
@@ -706,7 +708,7 @@ bool qSlicerSegmentEditorScissorsEffectPrivate::updateBrushModel(qMRMLWidget* vi
     segmentationToCameraTransform->Concatenate(worldToCameraMatrix.GetPointer());
     segmentationToCameraTransform->Concatenate(segmentationToWorldMatrix.GetPointer());
     double segmentationBounds_Camera[6] = { 0, -1, 0, -1, 0, -1 };
-    vtkOrientedImageDataResample::TransformOrientedImageDataBounds(modifierLabelmap, segmentationToCameraTransform.GetPointer(), segmentationBounds_Camera);
+    vtkOrientedImageDataResample::TransformOrientedImageDataBounds(referenceGeometry, segmentationToCameraTransform.GetPointer(), segmentationBounds_Camera);
     double clipRangeFromModifierLabelmap[2] = { std::min(segmentationBounds_Camera[4], segmentationBounds_Camera[5]),
                                                 std::max(segmentationBounds_Camera[4], segmentationBounds_Camera[5]) };
     // Extend bounds by half slice to make sure the boundaries are included
@@ -854,10 +856,10 @@ bool qSlicerSegmentEditorScissorsEffectPrivate::updateBrushStencil(qMRMLWidget* 
     qCritical() << Q_FUNC_INFO << ": Invalid segmentationNode";
     return false;
   }
-  vtkOrientedImageData* modifierLabelmap = q->modifierLabelmap();
-  if (!modifierLabelmap)
+  vtkOrientedImageData* referenceGeometry = q->referenceGeometryImage();
+  if (!referenceGeometry)
   {
-    qCritical() << Q_FUNC_INFO << ": Invalid modifierLabelmap";
+    qCritical() << Q_FUNC_INFO << ": Invalid reference geometry";
     return false;
   }
 
@@ -866,7 +868,7 @@ bool qSlicerSegmentEditorScissorsEffectPrivate::updateBrushStencil(qMRMLWidget* 
   this->WorldToModifierLabelmapIjkTransform->Identity();
 
   vtkNew<vtkMatrix4x4> segmentationToSegmentationIjkTransformMatrix;
-  modifierLabelmap->GetWorldToImageMatrix(segmentationToSegmentationIjkTransformMatrix.GetPointer());
+  referenceGeometry->GetWorldToImageMatrix(segmentationToSegmentationIjkTransformMatrix.GetPointer());
   this->WorldToModifierLabelmapIjkTransform->Concatenate(segmentationToSegmentationIjkTransformMatrix.GetPointer());
 
   vtkNew<vtkMatrix4x4> worldToSegmentationTransformMatrix;
@@ -878,15 +880,26 @@ bool qSlicerSegmentEditorScissorsEffectPrivate::updateBrushStencil(qMRMLWidget* 
   this->WorldToModifierLabelmapIjkTransformer->Update();
   if (this->operationInside())
   {
-    // Clip modifier labelmap to non-null region to make labelmap modification faster later
+    // Only the bounding box of the cut (inside the reference geometry) is processed, which is usually much smaller than the reference geometry
     vtkPolyData* brushModel_ModifierLabelmapIjk = this->WorldToModifierLabelmapIjkTransformer->GetOutput();
     double* boundsIjk = brushModel_ModifierLabelmapIjk->GetBounds();
-    this->BrushPolyDataToStencil->SetOutputWholeExtent(
-      floor(boundsIjk[0]) - 1, ceil(boundsIjk[1]) + 1, floor(boundsIjk[2]) - 1, ceil(boundsIjk[3]) + 1, floor(boundsIjk[4]) - 1, ceil(boundsIjk[5]) + 1);
+    int extent[6] = { 0, -1, 0, -1, 0, -1 };
+    referenceGeometry->GetExtent(extent);
+    for (int axis = 0; axis < 3; ++axis)
+    {
+      extent[2 * axis] = static_cast<int>(std::max<double>(extent[2 * axis], floor(boundsIjk[2 * axis]) - 1));
+      extent[2 * axis + 1] = static_cast<int>(std::min<double>(extent[2 * axis + 1], ceil(boundsIjk[2 * axis + 1]) + 1));
+      if (extent[2 * axis] > extent[2 * axis + 1])
+      {
+        // The cut is outside the reference geometry, there is nothing to modify
+        return false;
+      }
+    }
+    this->BrushPolyDataToStencil->SetOutputWholeExtent(extent);
   }
   else
   {
-    this->BrushPolyDataToStencil->SetOutputWholeExtent(modifierLabelmap->GetExtent());
+    this->BrushPolyDataToStencil->SetOutputWholeExtent(referenceGeometry->GetExtent());
   }
   return true;
 }
@@ -896,13 +909,6 @@ void qSlicerSegmentEditorScissorsEffectPrivate::paintApply(qMRMLWidget* viewWidg
 {
   Q_Q(qSlicerSegmentEditorScissorsEffect);
 
-  vtkOrientedImageData* modifierLabelmap = q->defaultModifierLabelmap();
-
-  if (!modifierLabelmap)
-  {
-    qCritical() << Q_FUNC_INFO << ": Invalid segmentationNode";
-    return;
-  }
   if (!q->parameterSetNode())
   {
     qCritical() << Q_FUNC_INFO << ": Invalid segment editor parameter set node!";
@@ -923,6 +929,12 @@ void qSlicerSegmentEditorScissorsEffectPrivate::paintApply(qMRMLWidget* viewWidg
   {
     return;
   }
+  vtkOrientedImageData* referenceGeometry = q->referenceGeometryImage();
+  if (!referenceGeometry)
+  {
+    qCritical() << Q_FUNC_INFO << ": Invalid reference geometry";
+    return;
+  }
 
   // Create a list of segment IDs that will be processed.
   std::string selectedSegmentID = q->parameterSetNode()->GetSelectedSegmentID() ? q->parameterSetNode()->GetSelectedSegmentID() : "";
@@ -932,7 +944,6 @@ void qSlicerSegmentEditorScissorsEffectPrivate::paintApply(qMRMLWidget* viewWidg
   {
     // Iterate through visible segments
     // set each as selected one by one
-    // Paint on modifier labelmap
     vtkMRMLSegmentationDisplayNode* displayNode = vtkMRMLSegmentationDisplayNode::SafeDownCast(segmentationNode->GetDisplayNode());
     if (displayNode)
     {
@@ -948,24 +959,6 @@ void qSlicerSegmentEditorScissorsEffectPrivate::paintApply(qMRMLWidget* viewWidg
   q->saveStateForUndo();
   QApplication::setOverrideCursor(QCursor(Qt::BusyCursor));
 
-  this->BrushPolyDataToStencil->Update();
-  vtkImageStencilData* stencilData = this->BrushPolyDataToStencil->GetOutput();
-  int stencilExtent[6] = { 0, -1, 0, -1, 0, -1 };
-  stencilData->GetExtent(stencilExtent);
-
-  vtkNew<vtkTransform> worldToModifierLabelmapIjkTransform;
-
-  vtkNew<vtkMatrix4x4> segmentationToSegmentationIjkTransformMatrix;
-  modifierLabelmap->GetImageToWorldMatrix(segmentationToSegmentationIjkTransformMatrix.GetPointer());
-  segmentationToSegmentationIjkTransformMatrix->Invert();
-  worldToModifierLabelmapIjkTransform->Concatenate(segmentationToSegmentationIjkTransformMatrix.GetPointer());
-
-  vtkNew<vtkMatrix4x4> worldToSegmentationTransformMatrix;
-  // We don't support painting in non-linearly transformed node (it could be implemented, but would probably slow down things too much)
-  // TODO: show a meaningful error message to the user if attempted
-  vtkMRMLTransformNode::GetMatrixTransformBetweenNodes(nullptr, segmentationNode->GetParentTransformNode(), worldToSegmentationTransformMatrix.GetPointer());
-  worldToModifierLabelmapIjkTransform->Concatenate(worldToSegmentationTransformMatrix.GetPointer());
-
   vtkNew<vtkImageStencilToImage> stencilToImage;
   stencilToImage->SetInputConnection(this->BrushPolyDataToStencil->GetOutputPort());
   if (this->operationInside())
@@ -979,21 +972,16 @@ void qSlicerSegmentEditorScissorsEffectPrivate::paintApply(qMRMLWidget* viewWidg
     stencilToImage->SetOutsideValue(q->m_FillValue);
   }
 
-  stencilToImage->SetOutputScalarType(modifierLabelmap->GetScalarType());
+  stencilToImage->SetOutputScalarType(VTK_UNSIGNED_CHAR);
+  stencilToImage->Update();
 
-  vtkNew<vtkImageChangeInformation> brushPositioner;
-  brushPositioner->SetInputConnection(stencilToImage->GetOutputPort());
-  brushPositioner->SetOutputSpacing(modifierLabelmap->GetSpacing());
-  brushPositioner->SetOutputOrigin(modifierLabelmap->GetOrigin());
-
-  brushPositioner->Update();
-  vtkNew<vtkOrientedImageData> orientedBrushPositionerOutput;
-  orientedBrushPositionerOutput->ShallowCopy(stencilToImage->GetOutput());
+  // The modifier labelmap is the image of the cut. It contains only the bounding box of the cut (the labelmap of the editor,
+  // which has the size of the reference geometry, is not used because it could be very large).
+  vtkNew<vtkOrientedImageData> modifierLabelmap;
+  modifierLabelmap->ShallowCopy(stencilToImage->GetOutput());
   vtkNew<vtkMatrix4x4> imageToWorld;
-  modifierLabelmap->GetImageToWorldMatrix(imageToWorld.GetPointer());
-  orientedBrushPositionerOutput->SetImageToWorldMatrix(imageToWorld.GetPointer());
-
-  vtkOrientedImageDataResample::ModifyImage(modifierLabelmap, orientedBrushPositionerOutput.GetPointer(), vtkOrientedImageDataResample::OPERATION_MAXIMUM);
+  referenceGeometry->GetImageToWorldMatrix(imageToWorld);
+  modifierLabelmap->SetImageToWorldMatrix(imageToWorld);
 
   // Notify editor about changes
   qSlicerSegmentEditorAbstractEffect::ModificationMode modificationMode = qSlicerSegmentEditorAbstractEffect::ModificationModeAdd;
@@ -1484,8 +1472,7 @@ bool qSlicerSegmentEditorScissorsEffect::processInteractionEvents(vtkRenderWindo
 
       // Paint on modifier labelmap
       vtkCellArray* lines = pipeline->PolyData->GetLines();
-      vtkOrientedImageData* modifierLabelmap = defaultModifierLabelmap();
-      if (lines->GetNumberOfCells() > 0 && modifierLabelmap)
+      if (lines->GetNumberOfCells() > 0)
       {
         d->paintApply(viewWidget);
         qSlicerSegmentEditorAbstractEffect::scheduleRender(viewWidget);
