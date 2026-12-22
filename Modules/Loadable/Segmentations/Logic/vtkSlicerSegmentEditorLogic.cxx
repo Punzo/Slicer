@@ -1194,14 +1194,30 @@ bool vtkSlicerSegmentEditorLogic::UpdateAlignedSourceVolume()
   vtkMRMLTransformNode::GetTransformBetweenNodes(
     sourceVolumeNode->GetParentTransformNode(), segmentationNode->GetParentTransformNode(), sourceVolumeToSegmentationTransform.GetPointer());
 
-  double backgroundValue = sourceVolumeNode->GetImageBackgroundScalarComponentAsDouble(0);
-  vtkOrientedImageDataResample::ResampleOrientedImageToReferenceOrientedImage(sourceVolume,
-                                                                              referenceImage,
-                                                                              this->AlignedSourceVolume,
-                                                                              /*linearInterpolation=*/true,
-                                                                              /*padImage=*/false,
-                                                                              sourceVolumeToSegmentationTransform,
-                                                                              backgroundValue);
+  if (sourceVolumeToSegmentationTransform->GetNumberOfConcatenatedTransforms() == 0                              //
+      && vtkOrientedImageDataResample::DoGeometriesMatch(sourceVolume.GetPointer(), referenceImage.GetPointer()) //
+      && vtkOrientedImageDataResample::DoExtentsMatch(sourceVolume.GetPointer(), referenceImage.GetPointer()))
+  {
+    // The source volume is already aligned with the segmentation (the usual case: the segmentation
+    // was made on it): the aligned source volume, which the effects only read, shares its voxels.
+    // ResampleOrientedImageToReferenceOrientedImage would copy them, which doubles the memory of the
+    // volume while the editor holds it (4 GB more for a cube of 4 GB, from the moment the volume is
+    // the source volume of an editor).
+    this->AlignedSourceVolume->ShallowCopy(sourceVolume);
+    // (newer than the source volume node: see the check of the modification times above)
+    this->AlignedSourceVolume->Modified();
+  }
+  else
+  {
+    double backgroundValue = sourceVolumeNode->GetImageBackgroundScalarComponentAsDouble(0);
+    vtkOrientedImageDataResample::ResampleOrientedImageToReferenceOrientedImage(sourceVolume,
+                                                                                referenceImage,
+                                                                                this->AlignedSourceVolume,
+                                                                                /*linearInterpolation=*/true,
+                                                                                /*padImage=*/false,
+                                                                                sourceVolumeToSegmentationTransform,
+                                                                                backgroundValue);
+  }
 
   this->AlignedSourceVolumeUpdateSourceVolumeNode = sourceVolumeNode;
   this->AlignedSourceVolumeUpdateSourceVolumeNodeTransform = sourceVolumeNode->GetParentTransformNode();
