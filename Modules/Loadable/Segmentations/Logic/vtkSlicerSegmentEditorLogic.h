@@ -396,6 +396,17 @@ protected:
   ~vtkSlicerSegmentEditorLogic() override;
 
 private:
+  /// Copy the region of the modifier labelmap that is used, and clear its voxels where editing is not allowed
+  /// (segment mask and editable intensity range of the segment editor node).
+  /// \param extent Region to copy. The entire modifier labelmap is copied if it is nullptr.
+  /// \return The masked modifier labelmap, nullptr in case of an error.
+  vtkSmartPointer<vtkOrientedImageData> CreateMaskedModifierLabelmap(vtkMRMLSegmentationNode* segmentationNode,
+                                                                     vtkSegment* segment,
+                                                                     vtkOrientedImageData* modifierLabelmap,
+                                                                     ModificationMode modificationMode,
+                                                                     const int extent[6],
+                                                                     bool bypassMasking);
+
   void UpdateSegmentationNodeObserver(vtkMRMLSegmentationNode* segmentationNode);
 
   /// Segment editor parameter set node containing all selections and working images

@@ -139,3 +139,105 @@ class SegmentationLogicTest(ScriptedLoadableModuleTest):
         # Assert the modifications have been taken into account
         segmentArray = slicer.util.arrayFromSegmentInternalBinaryLabelmap(self.logic.GetSegmentationNode(), segmentId)
         np.testing.assert_array_equal(segmentArray, expArray)
+
+    def _set_random_segments(self, count=4):
+        """Segments that share a labelmap. Returns their IDs and their voxels."""
+        reference = self.logic.GetReferenceImageGeometryString()
+        assert reference
+        shape = tuple(reversed(self.logic.GetModifierLabelmap().GetDimensions()))
+        labels = np.random.default_rng(1).integers(0, count + 3, shape)
+        segmentationNode = self.logic.GetSegmentationNode()
+        segmentIds = [self.logic.AddEmptySegment() for _ in range(count)]
+        for index, segmentId in enumerate(segmentIds):
+            slicer.util.updateSegmentBinaryLabelmapFromArray((labels == index + 1).astype(np.uint8), segmentationNode, segmentId, self.tinyVolumeNode)
+        segmentationNode.GetSegmentation().CollapseBinaryLabelmaps(False)
+        assert segmentationNode.GetSegmentation().GetNumberOfLayers() == 1
+        return segmentIds, [labels == index + 1 for index in range(count)]
+
+    def _segment_voxels(self, segmentIds):
+        segmentationNode = self.logic.GetSegmentationNode()
+        return [slicer.util.arrayFromSegmentBinaryLabelmap(segmentationNode, segmentId, self.tinyVolumeNode) != 0 for segmentId in segmentIds]
+
+    def test_masked_edit_changes_only_the_allowed_voxels(self):
+        """Add and erase a box with each mask mode, with and without intensity range,
+        with the extent of the box, a larger one and none: the voxels are the ones of a direct computation."""
+        node = self.segmentEditorNode
+        segmentationNode = self.logic.GetSegmentationNode()
+        segmentIds, voxels = self._set_random_segments()
+        volume = slicer.util.arrayFromVolume(self.tinyVolumeNode)
+        low, high = np.percentile(volume, (30, 80))
+        node.SetSourceVolumeIntensityMaskRange(float(low), float(high))
+        self.logic.SetCurrentSegmentID(segmentIds[0])
+        node.SetMaskSegmentID(segmentIds[1])
+        dims = self.logic.GetModifierLabelmap().GetDimensions()
+        box = [value for size in dims for value in (size // 4, size // 4 + max(1, size // 3))]
+        inBox = np.zeros(volume.shape, bool)
+        inBox[box[4] : box[5] + 1, box[2] : box[3] + 1, box[0] : box[1] + 1] = True
+        whole = [value for size in dims for value in (0, size - 1)]
+        inAny = np.any(voxels, axis=0)
+        everywhere = np.ones_like(inBox)
+        allowedByMask = {
+            slicer.vtkMRMLSegmentationNode.EditAllowedEverywhere: everywhere,
+            slicer.vtkMRMLSegmentationNode.EditAllowedInsideAllSegments: inAny,
+            slicer.vtkMRMLSegmentationNode.EditAllowedOutsideAllSegments: ~np.any(voxels[1:], axis=0),  # the edited segment is not in the mask
+            slicer.vtkMRMLSegmentationNode.EditAllowedInsideSingleSegment: voxels[1],
+        }
+        logicClass = vtkSlicerSegmentEditorLogic
+        self.logic.SetMaximumNumberOfUndoStates(2)
+        for maskMode, allowed in allowedByMask.items():
+            for intensityMask in (False, True):
+                for mode in (logicClass.ModificationModeAdd, logicClass.ModificationModeRemove):
+                    for overwriteMode in (node.OverwriteAllSegments, node.OverwriteNone):
+                        for extent in (box, whole, [0, -1, 0, -1, 0, -1]):
+                            node.SetMaskMode(maskMode)
+                            node.SetSourceVolumeIntensityMask(intensityMask)
+                            node.SetOverwriteMode(overwriteMode)
+                            assert self.logic.ResetModifierLabelmapToDefault()
+                            modifier = self.logic.GetModifierLabelmap()
+                            vtk.util.numpy_support.vtk_to_numpy(modifier.GetPointData().GetScalars()).reshape(volume.shape)[inBox] = 1
+                            modifier.Modified()
+
+                            edited = inBox & allowed
+                            if intensityMask:
+                                edited = edited & (volume >= low) & (volume <= high)
+                            expected = [voxel.copy() for voxel in voxels]
+                            if mode == logicClass.ModificationModeAdd:
+                                expected[0] |= edited
+                                if overwriteMode == node.OverwriteAllSegments:
+                                    for other in expected[1:]:
+                                        other &= ~edited
+                            else:
+                                if maskMode == slicer.vtkMRMLSegmentationNode.EditAllowedInsideSingleSegment:
+                                    # the segment itself can always be erased: its voxels are given back to the mask segment
+                                    edited = inBox
+                                    expected[1] |= voxels[0] & edited
+                                expected[0] &= ~edited
+
+                            self.logic.SaveStateForUndo()
+                            self.logic.ModifySegmentByLabelmap(segmentationNode, segmentIds[0], modifier, mode, extent, False, False)
+                            case = (maskMode, intensityMask, mode, overwriteMode, extent)
+                            for index, (actual, wanted) in enumerate(zip(self._segment_voxels(segmentIds), expected)):
+                                np.testing.assert_array_equal(actual, wanted, err_msg=f"segment {index}, case {case}")
+                            self.logic.Undo()
+                            for index, (actual, wanted) in enumerate(zip(self._segment_voxels(segmentIds), voxels)):
+                                np.testing.assert_array_equal(actual, wanted, err_msg=f"undo, segment {index}, case {case}")
+
+    def test_merged_labelmap_of_shared_and_overlapping_segments(self):
+        """The merged labelmap has the values of the segments, the last segment where they overlap."""
+        segmentationNode = self.logic.GetSegmentationNode()
+        segmentIds, voxels = self._set_random_segments()
+        # overlapping segment, in a labelmap of its own, in the middle of the list
+        overlapping = self.logic.AddEmptySegment()
+        overlap = np.random.default_rng(2).random(voxels[0].shape) < 0.3
+        slicer.util.updateSegmentBinaryLabelmapFromArray(overlap.astype(np.uint8), segmentationNode, overlapping, self.tinyVolumeNode)
+        assert segmentationNode.GetSegmentation().GetNumberOfLayers() == 2
+        order = [segmentIds[2], segmentIds[0], overlapping, segmentIds[3], segmentIds[1]]
+        voxelsById = dict(zip([*segmentIds, overlapping], [*voxels, overlap]))
+        expected = np.zeros(overlap.shape, np.int16)
+        ids = vtk.vtkStringArray()
+        for index, segmentId in enumerate(order):
+            ids.InsertNextValue(segmentId)
+            expected[voxelsById[segmentId]] = index + 1
+        labelmapNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode")
+        assert vtkSlicerSegmentationsModuleLogic.ExportSegmentsToLabelmapNode(segmentationNode, ids, labelmapNode, self.tinyVolumeNode)
+        np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmapNode), expected)

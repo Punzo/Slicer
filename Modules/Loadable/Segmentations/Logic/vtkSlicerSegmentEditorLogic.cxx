@@ -1683,6 +1683,185 @@ void vtkSlicerSegmentEditorLogic::ModifySegmentByLabelmap(vtkMRMLSegmentationNod
 }
 
 //-----------------------------------------------------------------------------
+namespace
+{
+// Threshold the part of the input image that is in the specified extent (inValue where the input is in the range, outValue elsewhere).
+// Returns nullptr if the input image has no voxel in the extent.
+vtkSmartPointer<vtkOrientedImageData> ThresholdImageInExtent(vtkOrientedImageData* input, const double range[2], double inValue, double outValue, const int extent[6])
+{
+  int updateExtent[6] = { 0, -1, 0, -1, 0, -1 };
+  input->GetExtent(updateExtent);
+  for (int axis = 0; axis < 3; ++axis)
+  {
+    updateExtent[2 * axis] = std::max(updateExtent[2 * axis], extent[2 * axis]);
+    updateExtent[2 * axis + 1] = std::min(updateExtent[2 * axis + 1], extent[2 * axis + 1]);
+    if (updateExtent[2 * axis] > updateExtent[2 * axis + 1])
+    {
+      return nullptr;
+    }
+  }
+  vtkNew<vtkImageThreshold> threshold;
+  threshold->SetInputData(input);
+  threshold->ThresholdBetween(range[0], range[1]);
+  threshold->SetInValue(inValue);
+  threshold->SetOutValue(outValue);
+  threshold->SetOutputScalarTypeToUnsignedChar();
+  threshold->UpdateExtent(updateExtent);
+  vtkSmartPointer<vtkOrientedImageData> output = vtkSmartPointer<vtkOrientedImageData>::New();
+  output->ShallowCopy(threshold->GetOutput());
+  output->CopyDirections(input);
+  return output;
+}
+} // namespace
+
+//-----------------------------------------------------------------------------
+vtkSmartPointer<vtkOrientedImageData> vtkSlicerSegmentEditorLogic::CreateMaskedModifierLabelmap(vtkMRMLSegmentationNode* segmentationNode,
+                                                                                                vtkSegment* segment,
+                                                                                                vtkOrientedImageData* modifierLabelmap,
+                                                                                                ModificationMode modificationMode,
+                                                                                                const int extent[6],
+                                                                                                bool bypassMasking)
+{
+  vtkMRMLSegmentEditorNode* parameterSetNode = this->GetSegmentEditorNode();
+  constexpr double eraseValue{ 0.0 };
+  constexpr double fillValue{ 1.0 };
+
+  const bool segmentMaskEnabled = !bypassMasking && parameterSetNode->GetMaskMode() != vtkMRMLSegmentationNode::EditAllowedEverywhere;
+  if (segmentMaskEnabled && this->GetReferenceImageGeometryString().empty())
+  {
+    if (this->IsVerbose)
+    {
+      vtkErrorMacro("" << __func__ << ": Failed to update mask labelmap");
+    }
+    return nullptr;
+  }
+
+  vtkOrientedImageData* sourceVolumeOrientedImageData = nullptr;
+  if (parameterSetNode->GetSourceVolumeIntensityMask())
+  {
+    if (!this->UpdateAlignedSourceVolume())
+    {
+      if (this->IsVerbose)
+      {
+        vtkErrorMacro("" << __func__ << ": Unable to update volume image");
+      }
+      return nullptr;
+    }
+    sourceVolumeOrientedImageData = this->GetAlignedSourceVolume();
+    if (!sourceVolumeOrientedImageData)
+    {
+      if (this->IsVerbose)
+      {
+        vtkErrorMacro("" << __func__ << ": Source volume image is empty");
+      }
+      return nullptr;
+    }
+    // Make sure the modifier labelmap has the same geometry as the source volume
+    if (!vtkOrientedImageDataResample::DoGeometriesMatch(modifierLabelmap, sourceVolumeOrientedImageData))
+    {
+      if (this->IsVerbose)
+      {
+        vtkErrorMacro("" << __func__ << ": Modifier labelmap should have the same geometry as the source volume");
+      }
+      return nullptr;
+    }
+  }
+
+  vtkSmartPointer<vtkOrientedImageData> maskedModifierLabelmap = vtkSmartPointer<vtkOrientedImageData>::New();
+  vtkOrientedImageDataResample::CopyImage(modifierLabelmap, maskedModifierLabelmap, extent);
+  int maskedExtent[6] = { 0, -1, 0, -1, 0, -1 };
+  maskedModifierLabelmap->GetExtent(maskedExtent);
+  if (maskedExtent[0] > maskedExtent[1] || maskedExtent[2] > maskedExtent[3] || maskedExtent[4] > maskedExtent[5])
+  {
+    return maskedModifierLabelmap;
+  }
+  vtkNew<vtkMatrix4x4> imageToWorldMatrix;
+  maskedModifierLabelmap->GetImageToWorldMatrix(imageToWorldMatrix);
+
+  vtkOrientedImageData* segmentLayerLabelmap =
+    vtkOrientedImageData::SafeDownCast(segment->GetRepresentation(segmentationNode->GetSegmentation()->GetSourceRepresentationName()));
+
+  const double segmentLabelRange[2] = { static_cast<double>(segment->GetLabelValue()), static_cast<double>(segment->GetLabelValue()) };
+
+  // Several temporary images are needed for the masking. Processing the labelmap in slabs keeps them small, even if the edited region is large.
+  constexpr vtkIdType maximumNumberOfVoxelsInSlab = 64 * 1024 * 1024;
+  const vtkIdType numberOfVoxelsInSlice = static_cast<vtkIdType>(maskedExtent[1] - maskedExtent[0] + 1) * (maskedExtent[3] - maskedExtent[2] + 1);
+  const int slabThickness = static_cast<int>(std::max<vtkIdType>(1, maximumNumberOfVoxelsInSlab / numberOfVoxelsInSlice));
+  for (int slabStart = maskedExtent[4]; slabStart <= maskedExtent[5]; slabStart += slabThickness)
+  {
+    int slabExtent[6] = { maskedExtent[0], maskedExtent[1], maskedExtent[2], maskedExtent[3], slabStart, std::min(slabStart + slabThickness - 1, maskedExtent[5]) };
+
+    // Mask image is non-zero where editing is not allowed
+    vtkNew<vtkOrientedImageData> maskImage;
+    maskImage->SetExtent(slabExtent);
+    maskImage->SetImageToWorldMatrix(imageToWorldMatrix);
+    if (segmentMaskEnabled)
+    {
+      vtkNew<vtkOrientedImageData> slabGeometry;
+      slabGeometry->SetExtent(slabExtent);
+      slabGeometry->SetImageToWorldMatrix(imageToWorldMatrix);
+      if (!segmentationNode->GenerateEditMask(maskImage,
+                                              parameterSetNode->GetMaskMode(),
+                                              slabGeometry,
+                                              parameterSetNode->GetSelectedSegmentID() ? parameterSetNode->GetSelectedSegmentID() : "",
+                                              parameterSetNode->GetMaskSegmentID() ? parameterSetNode->GetMaskSegmentID() : ""))
+      {
+        if (this->IsVerbose)
+        {
+          vtkErrorMacro("" << __func__ << ": Mask generation failed");
+        }
+        return nullptr;
+      }
+    }
+    else
+    {
+      maskImage->AllocateScalars(VTK_UNSIGNED_CHAR, 1);
+      vtkOrientedImageDataResample::FillImage(maskImage, eraseValue);
+    }
+
+    // Apply threshold mask if paint threshold is turned on
+    if (sourceVolumeOrientedImageData)
+    {
+      vtkSmartPointer<vtkOrientedImageData> thresholdMask =
+        ThresholdImageInExtent(sourceVolumeOrientedImageData, parameterSetNode->GetSourceVolumeIntensityMaskRange(), eraseValue, fillValue, slabExtent);
+      if (thresholdMask)
+      {
+        thresholdMask->SetGeometryFromImageToWorldMatrix(imageToWorldMatrix);
+        vtkOrientedImageDataResample::ModifyImage(maskImage, thresholdMask, vtkOrientedImageDataResample::OPERATION_MAXIMUM);
+      }
+    }
+
+    if (segmentLayerLabelmap && parameterSetNode->GetMaskMode() == vtkMRMLSegmentationNode::EditAllowedInsideSingleSegment
+        && modificationMode == vtkSlicerSegmentEditorLogic::ModificationModeRemove)
+    {
+      // If we are painting inside a segment, the erase effect can modify the current segment outside the masking region by adding back regions
+      // in the current segment. Add the current segment to the editable area
+      vtkSmartPointer<vtkOrientedImageData> invertedSegment = ThresholdImageInExtent(segmentLayerLabelmap, segmentLabelRange, eraseValue, fillValue, slabExtent);
+      if (invertedSegment)
+      {
+        vtkOrientedImageDataResample::ModifyImage(maskImage, invertedSegment, vtkOrientedImageDataResample::OPERATION_MINIMUM);
+      }
+    }
+
+    // Apply the mask to the modifier labelmap
+    vtkOrientedImageDataResample::ModifyImage(maskedModifierLabelmap, maskImage, vtkOrientedImageDataResample::OPERATION_MASKING, nullptr, 0, eraseValue);
+
+    if (segmentLayerLabelmap && modificationMode == vtkSlicerSegmentEditorLogic::ModificationModeSet)
+    {
+      // If modification mode is "set", we don't want to erase the existing labelmap outside the mask region,
+      // so we need to add it to the modifier labelmap
+      vtkSmartPointer<vtkOrientedImageData> segmentOutsideMask = ThresholdImageInExtent(segmentLayerLabelmap, segmentLabelRange, fillValue, eraseValue, slabExtent);
+      if (segmentOutsideMask)
+      {
+        vtkOrientedImageDataResample::ModifyImage(segmentOutsideMask, maskImage, vtkOrientedImageDataResample::OPERATION_MINIMUM);
+        vtkOrientedImageDataResample::ModifyImage(maskedModifierLabelmap, segmentOutsideMask, vtkOrientedImageDataResample::OPERATION_MAXIMUM);
+      }
+    }
+  }
+  return maskedModifierLabelmap;
+}
+
+//-----------------------------------------------------------------------------
 void vtkSlicerSegmentEditorLogic::ModifySegmentByLabelmap(vtkMRMLSegmentationNode* segmentationNode,
                                                           const char* segmentID,
                                                           vtkOrientedImageData* modifierLabelmapInput,
@@ -1741,143 +1920,34 @@ void vtkSlicerSegmentEditorLogic::ModifySegmentByLabelmap(vtkMRMLSegmentationNod
   RenderBlocker renderBlocker(this);
   constexpr float eraseValue{ 0.0 };
 
+  // Region of the modifier labelmap that is used. Everything below works only on this region, because the labelmaps can be
+  // very large and the edited region is usually small.
+  // When segment content is replaced (ModificationModeSet), all voxels of the modifier labelmap are used, otherwise only the non-zero voxels.
+  int region[6] = { 0, -1, 0, -1, 0, -1 };
+  if (modificationExtent[0] <= modificationExtent[1] && modificationExtent[2] <= modificationExtent[3] && modificationExtent[4] <= modificationExtent[5])
+  {
+    std::copy(modificationExtent, modificationExtent + 6, region);
+  }
+  else if (modificationMode != ModificationModeSet)
+  {
+    vtkOrientedImageDataResample::CalculateEffectiveExtent(modifierLabelmapInput, region);
+  }
+  // Without a valid region (for example, all voxels are zero) the entire modifier labelmap is used
+  const int* extent = (region[0] <= region[1] && region[2] <= region[3] && region[4] <= region[5]) ? region : nullptr;
+
   vtkSmartPointer<vtkOrientedImageData> modifierLabelmap = modifierLabelmapInput;
   if ((!bypassMasking && parameterSetNode->GetMaskMode() != vtkMRMLSegmentationNode::EditAllowedEverywhere) || parameterSetNode->GetSourceVolumeIntensityMask())
   {
-    constexpr float fillValue{ 1.0 };
-    vtkNew<vtkOrientedImageData> maskImage;
-    maskImage->SetExtent(modifierLabelmap->GetExtent());
-    maskImage->SetSpacing(modifierLabelmap->GetSpacing());
-    maskImage->SetOrigin(modifierLabelmap->GetOrigin());
-    maskImage->CopyDirections(modifierLabelmap);
-    maskImage->AllocateScalars(VTK_UNSIGNED_CHAR, 1);
-    vtkOrientedImageDataResample::FillImage(maskImage, eraseValue);
-
-    // Apply mask to modifier labelmap if masking is enabled
-    if (!bypassMasking && parameterSetNode->GetMaskMode() != vtkMRMLSegmentationNode::EditAllowedEverywhere)
+    // Make a copy so that we don't modify the original.
+    modifierLabelmap = this->CreateMaskedModifierLabelmap(segmentationNode, segment, modifierLabelmapInput, modificationMode, extent, bypassMasking);
+    if (!modifierLabelmap)
     {
-      if (!this->UpdateMaskLabelmap())
-      {
-        if (this->IsVerbose)
-        {
-          vtkErrorMacro("" << __func__ << ": Failed to update mask labelmap");
-        }
-        return;
-      }
-      vtkOrientedImageDataResample::ModifyImage(maskImage, this->GetMaskLabelmap(), vtkOrientedImageDataResample::OPERATION_MAXIMUM);
-    }
-
-    // Apply threshold mask if paint threshold is turned on
-    if (parameterSetNode->GetSourceVolumeIntensityMask())
-    {
-      if (!this->UpdateAlignedSourceVolume())
-      {
-        if (this->IsVerbose)
-        {
-          vtkErrorMacro("" << __func__ << ": Unable to update volume image");
-        }
-        return;
-      }
-
-      vtkOrientedImageData* sourceVolumeOrientedImageData = this->GetAlignedSourceVolume();
-      if (!sourceVolumeOrientedImageData)
-      {
-        if (this->IsVerbose)
-        {
-          vtkErrorMacro("" << __func__ << ": Source volume image is empty");
-        }
-        return;
-      }
-
-      // Make sure the modifier labelmap has the same geometry as the source volume
-      if (!vtkOrientedImageDataResample::DoGeometriesMatch(modifierLabelmap, sourceVolumeOrientedImageData))
-      {
-        if (this->IsVerbose)
-        {
-          vtkErrorMacro("" << __func__ << ": Modifier labelmap should have the same geometry as the source volume");
-        }
-        return;
-      }
-
-      // Create threshold image
-      vtkSmartPointer<vtkImageThreshold> threshold = vtkSmartPointer<vtkImageThreshold>::New();
-      threshold->SetInputData(sourceVolumeOrientedImageData);
-      threshold->ThresholdBetween(parameterSetNode->GetSourceVolumeIntensityMaskRange()[0], parameterSetNode->GetSourceVolumeIntensityMaskRange()[1]);
-      threshold->SetInValue(eraseValue);
-      threshold->SetOutValue(fillValue);
-      threshold->SetOutputScalarTypeToUnsignedChar();
-      threshold->Update();
-
-      vtkSmartPointer<vtkOrientedImageData> thresholdMask = vtkSmartPointer<vtkOrientedImageData>::New();
-      thresholdMask->ShallowCopy(threshold->GetOutput());
-      vtkSmartPointer<vtkMatrix4x4> modifierLabelmapToWorldMatrix = vtkSmartPointer<vtkMatrix4x4>::New();
-      modifierLabelmap->GetImageToWorldMatrix(modifierLabelmapToWorldMatrix);
-      thresholdMask->SetGeometryFromImageToWorldMatrix(modifierLabelmapToWorldMatrix);
-      vtkOrientedImageDataResample::ModifyImage(maskImage, thresholdMask, vtkOrientedImageDataResample::OPERATION_MAXIMUM);
-    }
-
-    vtkSmartPointer<vtkOrientedImageData> segmentLayerLabelmap =
-      vtkOrientedImageData::SafeDownCast(segment->GetRepresentation(segmentationNode->GetSegmentation()->GetSourceRepresentationName()));
-    if (segmentLayerLabelmap && this->GetSegmentEditorNode()->GetMaskMode() == vtkMRMLSegmentationNode::EditAllowedInsideSingleSegment
-        && modificationMode == vtkSlicerSegmentEditorLogic::ModificationModeRemove)
-    {
-      // If we are painting inside a segment, the erase effect can modify the current segment outside the masking region by adding back regions
-      // in the current segment. Add the current segment to the editable area
-      vtkNew<vtkImageThreshold> segmentInverter;
-      segmentInverter->SetInputData(segmentLayerLabelmap);
-      segmentInverter->SetInValue(eraseValue);
-      segmentInverter->SetOutValue(fillValue);
-      segmentInverter->ReplaceInOn();
-      segmentInverter->ThresholdBetween(segment->GetLabelValue(), segment->GetLabelValue());
-      segmentInverter->SetOutputScalarTypeToUnsignedChar();
-      segmentInverter->Update();
-
-      vtkNew<vtkOrientedImageData> invertedSegment;
-      invertedSegment->ShallowCopy(segmentInverter->GetOutput());
-      invertedSegment->CopyDirections(segmentLayerLabelmap);
-      vtkOrientedImageDataResample::ModifyImage(maskImage, invertedSegment, vtkOrientedImageDataResample::OPERATION_MINIMUM);
-    }
-
-    // Apply the mask to the modifier labelmap. Make a copy so that we don't modify the original.
-    modifierLabelmap = vtkSmartPointer<vtkOrientedImageData>::New();
-    modifierLabelmap->DeepCopy(modifierLabelmapInput);
-    vtkOrientedImageDataResample::ApplyImageMask(modifierLabelmap, maskImage, eraseValue, true);
-
-    if (segmentLayerLabelmap && modificationMode == vtkSlicerSegmentEditorLogic::ModificationModeSet)
-    {
-      // If modification mode is "set", we don't want to erase the existing labelmap outside the mask region,
-      // so we need to add it to the modifier labelmap
-      vtkNew<vtkImageThreshold> segmentThreshold;
-      segmentThreshold->SetInputData(segmentLayerLabelmap);
-      segmentThreshold->SetInValue(fillValue);
-      segmentThreshold->SetOutValue(eraseValue);
-      segmentThreshold->ReplaceInOn();
-      segmentThreshold->ThresholdBetween(segment->GetLabelValue(), segment->GetLabelValue());
-      segmentThreshold->SetOutputScalarTypeToUnsignedChar();
-      segmentThreshold->Update();
-
-      int segmentThresholdExtent[6] = { 0, -1, 0, -1, 0, -1 };
-      segmentThreshold->GetOutput()->GetExtent(segmentThresholdExtent);
-      if (segmentThresholdExtent[0] <= segmentThresholdExtent[1] && segmentThresholdExtent[2] <= segmentThresholdExtent[3]
-          && segmentThresholdExtent[4] <= segmentThresholdExtent[5])
-      {
-        vtkNew<vtkOrientedImageData> segmentOutsideMask;
-        segmentOutsideMask->ShallowCopy(segmentThreshold->GetOutput());
-        segmentOutsideMask->CopyDirections(segmentLayerLabelmap);
-        vtkOrientedImageDataResample::ModifyImage(segmentOutsideMask, maskImage, vtkOrientedImageDataResample::OPERATION_MINIMUM);
-        vtkOrientedImageDataResample::ModifyImage(modifierLabelmap, segmentOutsideMask, vtkOrientedImageDataResample::OPERATION_MAXIMUM);
-      }
+      return;
     }
   }
 
   // Copy the temporary padded modifier labelmap to the segment.
   // Mask and threshold was already applied on modifier labelmap at this point if requested.
-  const int* extent = modificationExtent;
-  if (extent[0] > extent[1] || extent[2] > extent[3] || extent[4] > extent[5])
-  {
-    // invalid extent, it means we have to work with the entire modifier labelmap
-    extent = nullptr;
-  }
 
   std::vector<std::string> allSegmentIDs;
   segmentationNode->GetSegmentation()->GetSegmentIDs(allSegmentIDs);
@@ -1918,13 +1988,14 @@ void vtkSlicerSegmentEditorLogic::ModifySegmentByLabelmap(vtkMRMLSegmentationNod
     segmentIDsToOverwrite = allSegmentIDs;
   }
 
-  // Create inverted binary labelmap
-  vtkSmartPointer<vtkImageThreshold> inverter = vtkSmartPointer<vtkImageThreshold>::New();
-  inverter->SetInputData(modifierLabelmap);
-  inverter->SetInValue(VTK_UNSIGNED_CHAR_MAX);
-  inverter->SetOutValue(eraseValue);
-  inverter->ThresholdByLower(0);
-  inverter->SetOutputScalarTypeToUnsignedChar();
+  // Create inverted binary labelmap (only in the region that is used)
+  auto createInvertedModifierLabelmap = [&modifierLabelmap, extent]() -> vtkSmartPointer<vtkOrientedImageData>
+  {
+    const double range[2] = { VTK_DOUBLE_MIN, 0.0 };
+    vtkSmartPointer<vtkOrientedImageData> inverted =
+      ThresholdImageInExtent(modifierLabelmap, range, VTK_UNSIGNED_CHAR_MAX, 0.0, extent ? extent : modifierLabelmap->GetExtent());
+    return inverted ? inverted : vtkSmartPointer<vtkOrientedImageData>::New();
+  };
 
   if (modificationMode == ModificationModeSet)
   {
@@ -1971,14 +2042,9 @@ void vtkSlicerSegmentEditorLogic::ModifySegmentByLabelmap(vtkMRMLSegmentationNod
   }
   else if (modificationMode == vtkSlicerSegmentEditorLogic::ModificationModeRemove || modificationMode == vtkSlicerSegmentEditorLogic::ModificationModeRemoveAll)
   {
-    inverter->Update();
-    vtkNew<vtkOrientedImageData> invertedModifierLabelmap;
-    invertedModifierLabelmap->ShallowCopy(inverter->GetOutput());
-    vtkNew<vtkMatrix4x4> imageToWorldMatrix;
-    modifierLabelmap->GetImageToWorldMatrix(imageToWorldMatrix.GetPointer());
-    invertedModifierLabelmap->SetGeometryFromImageToWorldMatrix(imageToWorldMatrix.GetPointer());
+    vtkSmartPointer<vtkOrientedImageData> invertedModifierLabelmap = createInvertedModifierLabelmap();
     bool minimumOfAllSegments = modificationMode == vtkSlicerSegmentEditorLogic::ModificationModeRemoveAll;
-    if (!vtkSlicerSegmentationsModuleLogic::SetBinaryLabelmapToSegment(invertedModifierLabelmap.GetPointer(),
+    if (!vtkSlicerSegmentationsModuleLogic::SetBinaryLabelmapToSegment(invertedModifierLabelmap,
                                                                        segmentationNode,
                                                                        segmentID,
                                                                        vtkSlicerSegmentationsModuleLogic::MODE_MERGE_MIN,
@@ -2019,12 +2085,7 @@ void vtkSlicerSegmentEditorLogic::ModifySegmentByLabelmap(vtkMRMLSegmentationNod
           || modificationMode == vtkSlicerSegmentEditorLogic::ModificationModeAdd //
           || modificationMode == vtkSlicerSegmentEditorLogic::ModificationModeRemoveAll))
   {
-    inverter->Update();
-    vtkNew<vtkOrientedImageData> invertedModifierLabelmap;
-    invertedModifierLabelmap->ShallowCopy(inverter->GetOutput());
-    vtkNew<vtkMatrix4x4> imageToWorldMatrix;
-    modifierLabelmap->GetImageToWorldMatrix(imageToWorldMatrix.GetPointer());
-    invertedModifierLabelmap->SetGeometryFromImageToWorldMatrix(imageToWorldMatrix.GetPointer());
+    vtkSmartPointer<vtkOrientedImageData> invertedModifierLabelmap = createInvertedModifierLabelmap();
 
     std::map<vtkDataObject*, bool> erased;
     for (const std::string& eraseSegmentID : segmentsToErase)
@@ -2056,20 +2117,16 @@ void vtkSlicerSegmentEditorLogic::ModifySegmentByLabelmap(vtkMRMLSegmentationNod
         invertedModifierLabelmap2 = vtkSmartPointer<vtkOrientedImageData>::New();
         invertedModifierLabelmap2->DeepCopy(invertedModifierLabelmap);
 
-        vtkNew<vtkOrientedImageData> maskImage;
-        maskImage->CopyDirections(currentLabelmap);
         for (const std::string& dontOverwriteID : dontOverwriteIDs)
         {
           vtkSegment* dontOverwriteSegment = segmentationNode->GetSegmentation()->GetSegment(dontOverwriteID);
-          vtkNew<vtkImageThreshold> threshold;
-          threshold->SetInputData(currentLabelmap);
-          threshold->ThresholdBetween(dontOverwriteSegment->GetLabelValue(), dontOverwriteSegment->GetLabelValue());
-          threshold->SetInValue(1);
-          threshold->SetOutValue(0);
-          threshold->SetOutputScalarTypeToUnsignedChar();
-          threshold->Update();
-          maskImage->ShallowCopy(threshold->GetOutput());
-          vtkOrientedImageDataResample::ApplyImageMask(invertedModifierLabelmap2, maskImage, VTK_UNSIGNED_CHAR_MAX, true);
+          const double labelRange[2] = { static_cast<double>(dontOverwriteSegment->GetLabelValue()), static_cast<double>(dontOverwriteSegment->GetLabelValue()) };
+          vtkSmartPointer<vtkOrientedImageData> maskImage = ThresholdImageInExtent(currentLabelmap, labelRange, 1.0, 0.0, invertedModifierLabelmap2->GetExtent());
+          if (maskImage)
+          {
+            vtkOrientedImageDataResample::ModifyImage(
+              invertedModifierLabelmap2, maskImage, vtkOrientedImageDataResample::OPERATION_MASKING, nullptr, 0, VTK_UNSIGNED_CHAR_MAX);
+          }
         }
       }
 

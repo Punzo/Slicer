@@ -684,7 +684,7 @@ bool vtkMRMLSegmentationNode::GenerateEditMask(vtkOrientedImageData* maskImage,
     threshold->ThresholdByLower(0);
     threshold->SetOutputScalarType(VTK_UNSIGNED_CHAR);
     threshold->Update();
-    maskImage->DeepCopy(threshold->GetOutput());
+    maskImage->ShallowCopy(threshold->GetOutput());
     maskImage->SetImageToWorldMatrix(referenceImageToWorldMatrix.GetPointer());
   }
 
