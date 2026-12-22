@@ -66,7 +66,7 @@ class SegmentEditorLevelTracingEffect(AbstractScriptedSegmentEditorLabelEffect):
         abortEvent = False
 
         # Only allow for slice views
-        if viewWidget.className() != "qMRMLSliceWidget":
+        if not viewWidget.inherits("qMRMLSliceWidget"):
             return abortEvent
         # Get draw pipeline for current slice
         pipeline = self.pipelineForWidget(viewWidget)

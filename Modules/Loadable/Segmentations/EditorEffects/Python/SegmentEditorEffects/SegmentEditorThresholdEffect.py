@@ -774,7 +774,7 @@ class SegmentEditorThresholdEffect(AbstractScriptedSegmentEditorEffect):
             return abortEvent
 
         # Only allow for slice views
-        if viewWidget.className() != "qMRMLSliceWidget":
+        if not viewWidget.inherits("qMRMLSliceWidget"):
             return abortEvent
 
         anyModifierKeyPressed = callerInteractor.GetShiftKey() or callerInteractor.GetControlKey() or callerInteractor.GetAltKey()

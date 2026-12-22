@@ -266,7 +266,7 @@ about each operation, hover the mouse over the option and wait for the tooltip t
             return False
 
         # Only allow for slice views
-        if viewWidget.className() != "qMRMLSliceWidget":
+        if not viewWidget.inherits("qMRMLSliceWidget"):
             return abortEvent
 
         if (
