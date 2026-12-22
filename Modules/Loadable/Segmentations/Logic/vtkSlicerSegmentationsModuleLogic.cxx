@@ -1795,6 +1795,16 @@ bool vtkSlicerSegmentationsModuleLogic::ImportLabelmapToSegmentationNode(vtkOrie
     vtkOrientedImageDataResample::TransformOrientedImage(labelOrientedImageData, labelmapToSegmentationTransform);
   }
 
+  // The segmentation must have voxels of its own: editing, clearing, and removing segments change the labelmap in place,
+  // which must not change the image that was imported.
+  vtkDataArray* labelScalars = labelOrientedImageData->GetPointData()->GetScalars();
+  if (labelScalars && labelScalars == labelmapImage->GetPointData()->GetScalars())
+  {
+    vtkSmartPointer<vtkDataArray> labelScalarsCopy = vtkSmartPointer<vtkDataArray>::Take(labelScalars->NewInstance());
+    labelScalarsCopy->DeepCopy(labelScalars);
+    labelOrientedImageData->GetPointData()->SetScalars(labelScalarsCopy);
+  }
+
   MRMLNodeModifyBlocker blocker(segmentationNode);
   for (int segmentIndex = 0; segmentIndex < updatedSegmentIDs->GetNumberOfValues(); ++segmentIndex)
   {

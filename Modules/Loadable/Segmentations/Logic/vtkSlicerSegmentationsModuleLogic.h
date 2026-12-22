@@ -267,6 +267,7 @@ public:
 
   /// Update segmentation from segments in a labelmap node.
   /// \param updatedSegmentIDs Defines how label values 1..N are mapped to segment IDs (0..N-1).
+  /// The segmentation gets a copy of the voxels: later edits of the segments do not change the imported labelmap.
   static bool ImportLabelmapToSegmentationNode(vtkMRMLLabelMapVolumeNode* labelmapNode,
                                                vtkMRMLSegmentationNode* segmentationNode,
                                                vtkStringArray* updatedSegmentIDs,
@@ -274,6 +275,7 @@ public:
 
   /// Update segmentation from segments in a labelmap node.
   /// \param updatedSegmentIDs Defines how label values 1..N are mapped to segment IDs (0..N-1).
+  /// The segmentation gets a copy of the voxels: later edits of the segments do not change the imported labelmap.
   static bool ImportLabelmapToSegmentationNode(vtkOrientedImageData* labelmapImage,
                                                vtkMRMLSegmentationNode* segmentationNode,
                                                vtkStringArray* updatedSegmentIDs,

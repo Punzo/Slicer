@@ -241,3 +241,75 @@ class SegmentationLogicTest(ScriptedLoadableModuleTest):
         labelmapNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode")
         assert vtkSlicerSegmentationsModuleLogic.ExportSegmentsToLabelmapNode(segmentationNode, ids, labelmapNode, self.tinyVolumeNode)
         np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmapNode), expected)
+
+
+class SegmentationImportTest(ScriptedLoadableModuleTest):
+    def setUp(self):
+        slicer.mrmlScene.Clear(0)
+
+    def test_segmentation_does_not_change_the_imported_labelmap(self):
+        labels = np.zeros((12, 10, 8), np.uint8)
+        labels[0:3] = 1
+        labels[4:8] = 2
+        labels[9:12] = 3
+        segmentIds = ["one", "two", "three"]
+        ids = vtk.vtkStringArray()
+        for segmentId in segmentIds:
+            ids.InsertNextValue(segmentId)
+        geometry = slicer.util.addVolumeFromArray(labels)
+
+        def importLabelmap(source, segmentationNode=None):
+            if not segmentationNode:
+                segmentationNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode")
+            assert vtkSlicerSegmentationsModuleLogic.ImportLabelmapToSegmentationNode(source, segmentationNode, ids)
+            return segmentationNode
+
+        def countVoxels(segmentationNode):
+            return [
+                int(np.count_nonzero(slicer.util.arrayFromSegmentBinaryLabelmap(segmentationNode, segmentId, geometry)))
+                if segmentationNode.GetSegmentation().GetSegment(segmentId) else None
+                for segmentId in segmentIds
+            ]
+
+        def paint(segmentationNode, mode):
+            editorNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentEditorNode")
+            logic = vtkSlicerSegmentEditorLogic()
+            logic.SetMRMLScene(slicer.mrmlScene)
+            logic.SetSegmentEditorNode(editorNode)
+            logic.SetSegmentationNode(segmentationNode)
+            logic.SetSourceVolumeNode(geometry)
+            logic.SetCurrentSegmentID("two")
+            logic.UpdateReferenceGeometryImage()
+            assert logic.ResetModifierLabelmapToDefault()
+            modifier = logic.GetModifierLabelmap()
+            vtk.util.numpy_support.vtk_to_numpy(modifier.GetPointData().GetScalars()).reshape(labels.shape)[0:6] = 1
+            modifier.Modified()
+            logic.ModifySegmentByLabelmap(segmentationNode, "two", modifier, mode, [0, -1, 0, -1, 0, -1], False, False)
+
+        voxelCounts = [240, 320, 240]
+        edits = {
+            "remove segment": (lambda node: node.GetSegmentation().RemoveSegment("two"), [240, None, 240]),
+            "clear segment": (lambda node: node.GetSegmentation().ClearSegment("two"), [240, 0, 240]),
+            "separate segment": (lambda node: node.GetSegmentation().SeparateSegmentLabelmap("two"), voxelCounts),
+            "paint": (lambda node: paint(node, vtkSlicerSegmentEditorLogic.ModificationModeAdd), [0, 640, 240]),
+            "erase": (lambda node: paint(node, vtkSlicerSegmentEditorLogic.ModificationModeRemove), [240, 160, 240]),
+            "import again": (lambda node: importLabelmap(labelmapNode, node), voxelCounts),
+        }
+        for name, (edit, expectedVoxelCounts) in edits.items():
+            with self.subTest(edit=name, source="volume"):
+                labelmapNode = slicer.util.addVolumeFromArray(labels.copy(), nodeClassName="vtkMRMLLabelMapVolumeNode")
+                segmentationNode = importLabelmap(labelmapNode)
+                assert countVoxels(segmentationNode) == voxelCounts
+                edit(segmentationNode)
+                np.testing.assert_array_equal(slicer.util.arrayFromVolume(labelmapNode), labels)
+                assert countVoxels(segmentationNode) == expectedVoxelCounts
+
+        with self.subTest(edit="remove segment", source="image"):
+            image = slicer.vtkOrientedImageData()
+            image.SetDimensions(8, 10, 12)
+            image.AllocateScalars(vtk.VTK_UNSIGNED_CHAR, 1)
+            vtk.util.numpy_support.vtk_to_numpy(image.GetPointData().GetScalars())[:] = labels.ravel()
+            segmentationNode = importLabelmap(image)
+            segmentationNode.GetSegmentation().RemoveSegment("two")
+            voxels = vtk.util.numpy_support.vtk_to_numpy(image.GetPointData().GetScalars())
+            np.testing.assert_array_equal(voxels, labels.ravel())
