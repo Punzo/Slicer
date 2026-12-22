@@ -54,6 +54,7 @@
 #include <functional>
 #include <mutex>
 #include <sstream>
+#include <unordered_map>
 
 // GDCM includes
 #ifdef vtkSegmentationCore_USE_UUID
@@ -1656,6 +1657,59 @@ void vtkSegmentation::MergeSegmentLabelmaps(std::vector<std::string> mergeSegmen
 }
 
 //---------------------------------------------------------------------------
+namespace
+{
+// Copy voxels of a labelmap into a merged labelmap, in the region that is contained in both images.
+// outputValues contains the value to be written for each label value. Voxels with other label values are not changed.
+template <class LabelType>
+void MergeLabelmapGeneric(vtkImageData* labelmap, vtkImageData* mergedLabelmap, const std::unordered_map<int, short>& outputValues)
+{
+  int extent[6] = { 0, -1, 0, -1, 0, -1 };
+  int mergedExtent[6] = { 0, -1, 0, -1, 0, -1 };
+  labelmap->GetExtent(extent);
+  mergedLabelmap->GetExtent(mergedExtent);
+  for (int axis = 0; axis < 3; ++axis)
+  {
+    extent[2 * axis] = std::max(extent[2 * axis], mergedExtent[2 * axis]);
+    extent[2 * axis + 1] = std::min(extent[2 * axis + 1], mergedExtent[2 * axis + 1]);
+    if (extent[2 * axis] > extent[2 * axis + 1])
+    {
+      return;
+    }
+  }
+  const vtkIdType numberOfRowsInSlice = extent[3] - extent[2] + 1;
+  const vtkIdType numberOfRows = numberOfRowsInSlice * (extent[5] - extent[4] + 1);
+  vtkSMPTools::For(0,
+                   numberOfRows,
+                   [&](vtkIdType firstRow, vtkIdType endRow)
+                   {
+                     // Neighbor voxels usually have the same label: search for the output value only when the label changes
+                     LabelType lastLabel = 0;
+                     auto lastOutput = outputValues.find(0);
+                     for (vtkIdType row = firstRow; row < endRow; ++row)
+                     {
+                       const int j = extent[2] + static_cast<int>(row % numberOfRowsInSlice);
+                       const int k = extent[4] + static_cast<int>(row / numberOfRowsInSlice);
+                       const LabelType* label = static_cast<const LabelType*>(labelmap->GetScalarPointer(extent[0], j, k));
+                       short* merged = static_cast<short*>(mergedLabelmap->GetScalarPointer(extent[0], j, k));
+                       for (int i = extent[0]; i <= extent[1]; ++i, ++label, ++merged)
+                       {
+                         if (*label != lastLabel)
+                         {
+                           lastLabel = *label;
+                           lastOutput = outputValues.find(static_cast<int>(lastLabel));
+                         }
+                         if (lastOutput != outputValues.end())
+                         {
+                           *merged = lastOutput->second;
+                         }
+                       }
+                     }
+                   });
+}
+} // namespace
+
+//---------------------------------------------------------------------------
 bool vtkSegmentation::GenerateMergedLabelmap(vtkOrientedImageData* sharedImageData,
                                              int extentComputationMode,
                                              vtkOrientedImageData* sharedLabelmapGeometry /*=nullptr*/,
@@ -1757,23 +1811,44 @@ bool vtkSegmentation::GenerateMergedLabelmap(vtkOrientedImageData* sharedImageDa
 
   // Create shared labelmap
   bool success = true;
-  short segmentIndex = 0;
-  for (std::vector<std::string>::iterator segmentIdIt = sharedSegmentIDs.begin(); segmentIdIt != sharedSegmentIDs.end(); ++segmentIdIt, ++segmentIndex)
+  const int numberOfSegments = static_cast<int>(sharedSegmentIDs.size());
+  for (int segmentIndex = 0; segmentIndex < numberOfSegments;)
   {
-    std::string currentSegmentId = *segmentIdIt;
-    vtkSegment* currentSegment = this->GetSegment(currentSegmentId);
+    vtkSegment* currentSegment = this->GetSegment(sharedSegmentIDs[segmentIndex]);
     if (!currentSegment)
     {
-      vtkErrorMacro("GenerateSharedLabelmap: Segment not found by ID: " << currentSegmentId);
+      vtkErrorMacro("GenerateSharedLabelmap: Segment not found by ID: " << sharedSegmentIDs[segmentIndex]);
       success = false;
+      ++segmentIndex;
       continue;
     }
 
     // Get binary labelmap from segment
     vtkOrientedImageData* representationBinaryLabelmap =
       vtkOrientedImageData::SafeDownCast(currentSegment->GetRepresentation(vtkSegmentationConverter::GetSegmentationBinaryLabelmapRepresentationName()));
+
+    // Consecutive segments that share the same labelmap are merged together, in a single pass over the voxels
+    // (a segmentation can contain hundreds of segments in a few very large labelmaps).
+    std::unordered_map<int, short> outputValues; // label value in the labelmap of the segments -> value in the merged labelmap
+    int firstSegmentIndex = segmentIndex;
+    while (segmentIndex < numberOfSegments)
+    {
+      vtkSegment* segment = this->GetSegment(sharedSegmentIDs[segmentIndex]);
+      if (!segment || segment->GetRepresentation(vtkSegmentationConverter::GetSegmentationBinaryLabelmapRepresentationName()) != representationBinaryLabelmap)
+      {
+        break;
+      }
+      int labelValue = backgroundColorIndex + 1 + segmentIndex;
+      if (labelValues)
+      {
+        labelValue = labelValues->GetValue(segmentIndex);
+      }
+      outputValues[segment->GetLabelValue()] = static_cast<short>(vtkMath::ClampValue<int>(labelValue, VTK_SHORT_MIN, VTK_SHORT_MAX));
+      ++segmentIndex;
+    }
+
     // If binary labelmap is empty then skip
-    if (representationBinaryLabelmap->IsEmpty())
+    if (!representationBinaryLabelmap || representationBinaryLabelmap->IsEmpty())
     {
       continue;
     }
@@ -1790,7 +1865,7 @@ bool vtkSegmentation::GenerateMergedLabelmap(vtkOrientedImageData* sharedImageDa
       // Resample segment labelmap for merging
       if (!vtkOrientedImageDataResample::ResampleOrientedImageToReferenceGeometry(representationBinaryLabelmap, sharedImageToWorldMatrix, resampledBinaryLabelmap))
       {
-        vtkErrorMacro("GenerateSharedLabelmap: ResampleOrientedImageToReferenceGeometry failed for segment " << currentSegmentId);
+        vtkErrorMacro("GenerateSharedLabelmap: ResampleOrientedImageToReferenceGeometry failed for segment " << sharedSegmentIDs[firstSegmentIndex]);
         success = false;
         continue;
       }
@@ -1799,26 +1874,16 @@ bool vtkSegmentation::GenerateMergedLabelmap(vtkOrientedImageData* sharedImageDa
       binaryLabelmap = resampledBinaryLabelmap;
     }
 
-    vtkNew<vtkOrientedImageData> thresholdedLabelmap;
-    vtkNew<vtkImageThreshold> threshold;
-    threshold->SetInputData(binaryLabelmap);
-    threshold->ThresholdBetween(currentSegment->GetLabelValue(), currentSegment->GetLabelValue());
-    threshold->SetInValue(1);
-    threshold->SetOutValue(0);
-    threshold->Update();
-    thresholdedLabelmap->ShallowCopy(threshold->GetOutput());
-    thresholdedLabelmap->CopyDirections(binaryLabelmap);
-    binaryLabelmap = thresholdedLabelmap;
-
-    int labelValue = backgroundColorIndex + 1 + segmentIndex;
-    if (labelValues)
-    {
-      labelValue = labelValues->GetValue(segmentIndex);
-    }
-
     // Copy image data voxels into shared labelmap with the proper color index
-    vtkOrientedImageDataResample::ModifyImage(sharedImageData, binaryLabelmap, vtkOrientedImageDataResample::OPERATION_MASKING, nullptr, 0, labelValue);
+    switch (binaryLabelmap->GetScalarType())
+    {
+      vtkTemplateMacro(MergeLabelmapGeneric<VTK_TT>(binaryLabelmap, sharedImageData, outputValues));
+      default:
+        vtkErrorMacro("GenerateSharedLabelmap: Unknown scalar type in the labelmap of segment " << sharedSegmentIDs[firstSegmentIndex]);
+        success = false;
+    }
   }
+  sharedImageData->Modified();
 
   return success;
 }
