@@ -366,6 +366,18 @@ public:
   std::chrono::steady_clock::time_point OutOfCoreTimerStart;
   void StopOutOfCoreTimer();
 
+  /// The volumes rendered out of core in all the views share the GPU memory:
+  /// a view that leaves the layout gives back its bricks. A change of layout
+  /// first removes all the views from the layout and then adds the ones shown,
+  /// so it is checked when the change is over.
+  void OnViewNodeModified();
+  void ReleaseOutOfCoreBricks(vtkVolumeMapper* mapper);
+  void StopLayoutTimer();
+  bool ViewMappedInLayout = false;
+  vtkWeakPointer<vtkRenderWindowInteractor> LayoutTimerInteractor;
+  int LayoutTimerId = 0;
+  unsigned long LayoutTimerObserverTag = 0;
+
 private:
   /// Multi-volume actor using a common mapper for rendering the multiple volumes
   vtkSmartPointer<vtkMultiVolume> MultiVolumeActor;
@@ -438,6 +450,7 @@ vtkMRMLVolumeRenderingDisplayableManager::vtkInternal::vtkInternal(vtkMRMLVolume
 vtkMRMLVolumeRenderingDisplayableManager::vtkInternal::~vtkInternal()
 {
   this->StopOutOfCoreTimer();
+  this->StopLayoutTimer();
   this->ClearDisplayableNodes();
 
   // Clean up the volume rendering window level widget
@@ -1155,11 +1168,7 @@ void vtkMRMLVolumeRenderingDisplayableManager::vtkInternal::UpdateDisplayNodePip
     // The bricks of a hidden volume are removed from the GPU, since all the
     // volumes rendered out of core share its memory. The coarse levels stay in
     // the RAM; if they did not fit in it, showing the volume tries again.
-    vtkOpenGLGPUVolumeRayCastMapper* mapper = vtkOpenGLGPUVolumeRayCastMapper::SafeDownCast(this->GetVolumeMapper(displayNode));
-    if (mapper && mapper->GetOutOfCoreActive())
-    {
-      mapper->ReleaseGraphicsResources(this->External->GetRenderer()->GetRenderWindow());
-    }
+    this->ReleaseOutOfCoreBricks(this->GetVolumeMapper(displayNode));
   }
   // Workaround for lack of support for Visibility flag in vtkMultiVolume's vtkVolume members
   // TODO: Remove when https://gitlab.kitware.com/vtk/vtk/issues/17302 is fixed in VTK
@@ -1498,6 +1507,19 @@ void vtkMRMLVolumeRenderingDisplayableManager::vtkInternal::OnOutOfCoreRefinemen
   {
     // Interactor timers are shared: only react to ours.
     const int* timerId = static_cast<const int*>(callData);
+    if (timerId && self->LayoutTimerId != 0 && *timerId == self->LayoutTimerId)
+    {
+      self->StopLayoutTimer();
+      vtkMRMLViewNode* viewNode = self->External->GetMRMLViewNode();
+      if (viewNode && !viewNode->IsMappedInLayout())
+      {
+        for (Pipeline* pipeline : self->DisplayPipelines)
+        {
+          self->ReleaseOutOfCoreBricks(self->GetVolumeMapper(pipeline->DisplayNode));
+        }
+      }
+      return;
+    }
     if (!timerId || *timerId != self->OutOfCoreTimerId)
     {
       return;
@@ -1872,6 +1894,58 @@ vtkMRMLVolumeRenderingDisplayableManager::vtkMRMLVolumeRenderingDisplayableManag
 }
 
 //---------------------------------------------------------------------------
+void vtkMRMLVolumeRenderingDisplayableManager::vtkInternal::ReleaseOutOfCoreBricks(vtkVolumeMapper* mapper)
+{
+  vtkOpenGLGPUVolumeRayCastMapper* openGLMapper = vtkOpenGLGPUVolumeRayCastMapper::SafeDownCast(mapper);
+  if (openGLMapper && openGLMapper->GetOutOfCoreActive() && this->External->GetRenderer())
+  {
+    openGLMapper->ReleaseGraphicsResources(this->External->GetRenderer()->GetRenderWindow());
+  }
+}
+
+//---------------------------------------------------------------------------
+void vtkMRMLVolumeRenderingDisplayableManager::vtkInternal::OnViewNodeModified()
+{
+  vtkMRMLViewNode* viewNode = this->External->GetMRMLViewNode();
+  const bool mapped = viewNode && viewNode->IsMappedInLayout();
+  // Views that are not in a layout manager are never mapped: only the change counts.
+  const bool left = this->ViewMappedInLayout && !mapped;
+  this->ViewMappedInLayout = mapped;
+  vtkRenderWindowInteractor* interactor = this->External->GetInteractor();
+  if (!left || this->LayoutTimerId != 0 || !interactor)
+  {
+    return;
+  }
+  this->LayoutTimerInteractor = interactor;
+  this->LayoutTimerObserverTag = interactor->AddObserver(vtkCommand::TimerEvent, this->OutOfCoreRefinementCallback);
+  this->LayoutTimerId = interactor->CreateOneShotTimer(OutOfCoreBuildPollMs);
+  if (this->LayoutTimerId == 0)
+  {
+    this->StopLayoutTimer(); // no timer support: the bricks stay
+  }
+}
+
+//---------------------------------------------------------------------------
+void vtkMRMLVolumeRenderingDisplayableManager::vtkInternal::StopLayoutTimer()
+{
+  vtkRenderWindowInteractor* interactor = this->LayoutTimerInteractor;
+  if (interactor)
+  {
+    if (this->LayoutTimerId != 0)
+    {
+      interactor->DestroyTimer(this->LayoutTimerId);
+    }
+    if (this->LayoutTimerObserverTag != 0)
+    {
+      interactor->RemoveObserver(this->LayoutTimerObserverTag);
+    }
+  }
+  this->LayoutTimerInteractor = nullptr;
+  this->LayoutTimerId = 0;
+  this->LayoutTimerObserverTag = 0;
+}
+
+//---------------------------------------------------------------------------
 vtkMRMLVolumeRenderingDisplayableManager::~vtkMRMLVolumeRenderingDisplayableManager()
 {
   delete this->Internal;
@@ -2086,6 +2160,10 @@ void vtkMRMLVolumeRenderingDisplayableManager::ProcessMRMLNodesEvents(vtkObject*
   else if (caller->IsA("vtkMRMLViewNode"))
   {
     this->Internal->UpdatePipelineTransforms(nullptr);
+    if (caller == this->GetMRMLViewNode())
+    {
+      this->Internal->OnViewNodeModified();
+    }
   }
   //
   // Other events
