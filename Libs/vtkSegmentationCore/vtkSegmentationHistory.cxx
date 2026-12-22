@@ -22,14 +22,207 @@
 #include "vtkSegmentationHistory.h"
 #include "vtkSegmentationConverterFactory.h"
 #include "vtkSegmentation.h"
+#include "vtkOrientedImageData.h"
+#include "vtkSegmentationConverter.h"
 
 // VTK includes
 #include <vtkNew.h>
 #include <vtkObjectFactory.h>
 #include <vtkCallbackCommand.h>
+#include <vtkDataArray.h>
+#include <vtkMatrix4x4.h>
+#include <vtkPointData.h>
+#include <vtkSMPTools.h>
 
 // std includes
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <set>
+
+//----------------------------------------------------------------------------
+// Segments are a small part of a labelmap, most of the voxels next to each other are equal: each slice is stored as runs
+// (number of voxels, value). A slice that would not be smaller this way (noise) is stored as it is.
+class vtkSegmentationHistory::CompressedLabelmap
+{
+public:
+  /// Store a labelmap. Returns nullptr if it is not a labelmap with one integer component.
+  static std::shared_ptr<CompressedLabelmap> New(vtkOrientedImageData* labelmap)
+  {
+    if (!labelmap || !labelmap->GetPointData() || !labelmap->GetPointData()->GetScalars() || labelmap->GetNumberOfScalarComponents() != 1
+        || labelmap->GetPointData()->GetNumberOfArrays() != 1 || labelmap->GetNumberOfPoints() != labelmap->GetPointData()->GetScalars()->GetNumberOfTuples())
+    {
+      return nullptr;
+    }
+    std::shared_ptr<CompressedLabelmap> compressed = std::make_shared<CompressedLabelmap>();
+    int dimensions[3] = { 0, 0, 0 };
+    labelmap->GetDimensions(dimensions);
+    compressed->SliceSize = static_cast<size_t>(dimensions[0]) * dimensions[1];
+    compressed->Slices.resize(dimensions[2]);
+    // Everything but the voxels
+    compressed->Geometry->CopyStructure(labelmap);
+    labelmap->GetImageToWorldMatrix(compressed->ImageToWorld);
+    compressed->ScalarName = labelmap->GetPointData()->GetScalars()->GetName() ? labelmap->GetPointData()->GetScalars()->GetName() : "";
+    compressed->ScalarType = labelmap->GetScalarType();
+    // Voxels are only compared and copied: the type does not matter, only its size
+    const void* voxels = labelmap->GetPointData()->GetScalars()->GetVoidPointer(0);
+    switch (labelmap->GetScalarSize())
+    {
+      case 1: compressed->Compress(static_cast<const uint8_t*>(voxels)); break;
+      case 2: compressed->Compress(static_cast<const uint16_t*>(voxels)); break;
+      case 4: compressed->Compress(static_cast<const uint32_t*>(voxels)); break;
+      default: return nullptr;
+    }
+    compressed->Time.Modified();
+    return compressed;
+  }
+
+  /// Create the labelmap that was stored
+  vtkSmartPointer<vtkOrientedImageData> GetLabelmap() const
+  {
+    vtkSmartPointer<vtkOrientedImageData> labelmap = vtkSmartPointer<vtkOrientedImageData>::New();
+    labelmap->CopyStructure(this->Geometry);
+    labelmap->SetImageToWorldMatrix(this->ImageToWorld);
+    labelmap->AllocateScalars(this->ScalarType, 1);
+    if (!this->ScalarName.empty())
+    {
+      labelmap->GetPointData()->GetScalars()->SetName(this->ScalarName.c_str());
+    }
+    void* voxels = labelmap->GetPointData()->GetScalars()->GetVoidPointer(0);
+    switch (labelmap->GetScalarSize())
+    {
+      case 1: this->Decompress(static_cast<uint8_t*>(voxels)); break;
+      case 2: this->Decompress(static_cast<uint16_t*>(voxels)); break;
+      case 4: this->Decompress(static_cast<uint32_t*>(voxels)); break;
+      default: break;
+    }
+    return labelmap;
+  }
+
+  /// Time when the labelmap was stored
+  vtkMTimeType GetMTime() const { return this->Time.GetMTime(); }
+
+  size_t GetMemorySize() const
+  {
+    size_t size = 0;
+    for (const Slice& slice : this->Slices)
+    {
+      size += slice.Data.capacity() + sizeof(Slice);
+    }
+    return size;
+  }
+
+private:
+  struct Slice
+  {
+    std::vector<unsigned char> Data; // runs: number of voxels (32 bits) and value of each; or the voxels
+    bool Runs{ true };
+  };
+
+  template <class T>
+  void Compress(const T* voxels)
+  {
+    vtkSMPTools::For(0,
+                     static_cast<vtkIdType>(this->Slices.size()),
+                     [this, voxels](vtkIdType first, vtkIdType last)
+                     {
+                       const size_t runSize = sizeof(uint32_t) + sizeof(T);
+                       const size_t rawSize = this->SliceSize * sizeof(T);
+                       std::vector<unsigned char> runs;
+                       for (vtkIdType index = first; index < last; ++index)
+                       {
+                         const T* slice = voxels + index * this->SliceSize;
+                         runs.clear();
+                         size_t start = 0;
+                         while (start < this->SliceSize && runs.size() + runSize < rawSize)
+                         {
+                           const size_t end = GetEndOfRun(slice, start, this->SliceSize);
+                           const uint32_t length = static_cast<uint32_t>(end - start);
+                           const size_t position = runs.size();
+                           runs.resize(position + runSize);
+                           std::memcpy(runs.data() + position, &length, sizeof(length));
+                           std::memcpy(runs.data() + position + sizeof(length), slice + start, sizeof(T));
+                           start = end;
+                         }
+                         Slice& output = this->Slices[index];
+                         output.Runs = (start == this->SliceSize);
+                         if (output.Runs)
+                         {
+                           output.Data.assign(runs.begin(), runs.end());
+                         }
+                         else
+                         {
+                           const unsigned char* bytes = reinterpret_cast<const unsigned char*>(slice);
+                           output.Data.assign(bytes, bytes + rawSize);
+                         }
+                       }
+                     });
+  }
+
+  /// Index after the last voxel that is equal to the voxel at start, and next to it
+  template <class T>
+  static size_t GetEndOfRun(const T* slice, size_t start, size_t size)
+  {
+    const T value = slice[start];
+    const size_t blockSize = 64;
+    size_t end = start + 1;
+    while (end + blockSize <= size)
+    {
+      unsigned int numberOfDifferences = 0;
+      for (size_t i = 0; i < blockSize; ++i)
+      {
+        numberOfDifferences += (slice[end + i] != value);
+      }
+      if (numberOfDifferences > 0)
+      {
+        break;
+      }
+      end += blockSize;
+    }
+    while (end < size && slice[end] == value)
+    {
+      ++end;
+    }
+    return end;
+  }
+
+  template <class T>
+  void Decompress(T* voxels) const
+  {
+    vtkSMPTools::For(0,
+                     static_cast<vtkIdType>(this->Slices.size()),
+                     [this, voxels](vtkIdType first, vtkIdType last)
+                     {
+                       const size_t runSize = sizeof(uint32_t) + sizeof(T);
+                       for (vtkIdType index = first; index < last; ++index)
+                       {
+                         const Slice& input = this->Slices[index];
+                         T* output = voxels + index * this->SliceSize;
+                         if (!input.Runs)
+                         {
+                           std::memcpy(output, input.Data.data(), input.Data.size());
+                           continue;
+                         }
+                         for (size_t position = 0; position < input.Data.size(); position += runSize)
+                         {
+                           uint32_t length = 0;
+                           T value;
+                           std::memcpy(&length, input.Data.data() + position, sizeof(length));
+                           std::memcpy(&value, input.Data.data() + position + sizeof(length), sizeof(T));
+                           output = std::fill_n(output, length, value);
+                         }
+                       }
+                     });
+  }
+
+  vtkNew<vtkOrientedImageData> Geometry;
+  vtkNew<vtkMatrix4x4> ImageToWorld;
+  std::string ScalarName;
+  int ScalarType{ VTK_VOID };
+  size_t SliceSize{ 0 };
+  std::vector<Slice> Slices;
+  vtkTimeStamp Time;
+};
 
 //----------------------------------------------------------------------------
 vtkStandardNewMacro(vtkSegmentationHistory);
@@ -130,6 +323,8 @@ bool vtkSegmentationHistory::SaveState()
   this->Segmentation->GetSegmentIDs(segmentIDs);
   newSegmentationState.SegmentIds = segmentIDs;
   std::map<vtkDataObject*, vtkDataObject*> savedObjects;
+  std::map<vtkDataObject*, std::shared_ptr<CompressedLabelmap>> savedLabelmaps;
+  const std::string labelmapName = vtkSegmentationConverter::GetBinaryLabelmapRepresentationName();
   for (std::vector<std::string>::iterator segmentIDIt = segmentIDs.begin(); segmentIDIt != segmentIDs.end(); ++segmentIDIt)
   {
     vtkSegment* segment = this->Segmentation->GetSegment(*segmentIDIt);
@@ -150,8 +345,57 @@ bool vtkSegmentationHistory::SaveState()
       }
     }
 
+    // Binary labelmap: stored compressed, once for all the segments that share it, and not again if it is the same as in
+    // the previous state
+    vtkOrientedImageData* labelmap = vtkOrientedImageData::SafeDownCast(segment->GetRepresentation(labelmapName));
+    std::shared_ptr<CompressedLabelmap> compressedLabelmap;
+    if (labelmap)
+    {
+      std::map<vtkDataObject*, std::shared_ptr<CompressedLabelmap>>::iterator savedLabelmapIt = savedLabelmaps.find(labelmap);
+      if (savedLabelmapIt != savedLabelmaps.end())
+      {
+        compressedLabelmap = savedLabelmapIt->second;
+      }
+      else
+      {
+        if (this->SegmentationStates.size() > 0)
+        {
+          LabelmapsMap::iterator baselineLabelmapIt = this->SegmentationStates.back().Labelmaps.find(*segmentIDIt);
+          if (baselineLabelmapIt != this->SegmentationStates.back().Labelmaps.end() && baselineLabelmapIt->second->GetMTime() > labelmap->GetMTime())
+          {
+            compressedLabelmap = baselineLabelmapIt->second;
+          }
+        }
+        if (!compressedLabelmap)
+        {
+          compressedLabelmap = CompressedLabelmap::New(labelmap);
+        }
+        savedLabelmaps[labelmap] = compressedLabelmap;
+      }
+    }
+
     vtkSmartPointer<vtkSegment> segmentClone = vtkSmartPointer<vtkSegment>::New();
-    vtkSegmentation::CopySegment(segmentClone, segment, baselineSegment, savedObjects);
+    if (compressedLabelmap)
+    {
+      newSegmentationState.Labelmaps[*segmentIDIt] = compressedLabelmap;
+      // (the other representations are copied from a segment that has them all, except the labelmap)
+      vtkNew<vtkSegment> segmentWithoutLabelmap;
+      segmentWithoutLabelmap->DeepCopyMetadata(segment);
+      std::vector<std::string> representationNames;
+      segment->GetContainedRepresentationNames(representationNames);
+      for (const std::string& representationName : representationNames)
+      {
+        if (representationName != labelmapName)
+        {
+          segmentWithoutLabelmap->AddRepresentation(representationName, segment->GetRepresentation(representationName));
+        }
+      }
+      vtkSegmentation::CopySegment(segmentClone, segmentWithoutLabelmap, baselineSegment, savedObjects);
+    }
+    else
+    {
+      vtkSegmentation::CopySegment(segmentClone, segment, baselineSegment, savedObjects);
+    }
     newSegmentationState.Segments[*segmentIDIt] = segmentClone;
   }
   this->SegmentationStates.push_back(newSegmentationState);
@@ -226,6 +470,8 @@ bool vtkSegmentationHistory::RestoreState(unsigned int stateIndex)
 
   std::set<std::string> segmentIDsToKeep;
   std::map<vtkDataObject*, vtkDataObject*> restoredRepresentations;
+  std::map<CompressedLabelmap*, vtkSmartPointer<vtkOrientedImageData>> restoredLabelmaps;
+  const std::string labelmapName = vtkSegmentationConverter::GetBinaryLabelmapRepresentationName();
   for (SegmentsMap::iterator restoredSegmentsIt = restoredState.Segments.begin(); restoredSegmentsIt != restoredState.Segments.end(); ++restoredSegmentsIt)
   {
     vtkSegment* segmentToRestore = restoredSegmentsIt->second;
@@ -239,6 +485,12 @@ bool vtkSegmentationHistory::RestoreState(unsigned int stateIndex)
 
     std::vector<std::string> restoredRepresentationNames;
     segmentToRestore->GetContainedRepresentationNames(restoredRepresentationNames);
+    LabelmapsMap::iterator compressedLabelmapIt = restoredState.Labelmaps.find(restoredSegmentsIt->first);
+    if (compressedLabelmapIt != restoredState.Labelmaps.end())
+    {
+      // (names are in alphabetical order)
+      restoredRepresentationNames.insert(std::upper_bound(restoredRepresentationNames.begin(), restoredRepresentationNames.end(), labelmapName), labelmapName);
+    }
     std::vector<std::string> currentRepresentationNames;
     segment->GetContainedRepresentationNames(currentRepresentationNames);
     if (restoredRepresentationNames != currentRepresentationNames)
@@ -247,6 +499,16 @@ bool vtkSegmentationHistory::RestoreState(unsigned int stateIndex)
     }
 
     vtkSegmentation::CopySegment(segment, segmentToRestore, nullptr, restoredRepresentations);
+    if (compressedLabelmapIt != restoredState.Labelmaps.end())
+    {
+      // Segments that shared a labelmap share the restored one
+      vtkSmartPointer<vtkOrientedImageData>& labelmap = restoredLabelmaps[compressedLabelmapIt->second.get()];
+      if (!labelmap)
+      {
+        labelmap = compressedLabelmapIt->second->GetLabelmap();
+      }
+      segment->AddRepresentation(labelmapName, labelmap);
+    }
 
     // Remove representations that are not in the restoring segment
     for (std::string representationName : currentRepresentationNames)
@@ -282,6 +544,24 @@ bool vtkSegmentationHistory::RestoreState(unsigned int stateIndex)
   }
   this->Modified();
   return true;
+}
+
+//---------------------------------------------------------------------------
+size_t vtkSegmentationHistory::GetLabelmapMemorySize()
+{
+  std::set<CompressedLabelmap*> labelmaps;
+  size_t size = 0;
+  for (const SegmentationState& state : this->SegmentationStates)
+  {
+    for (const auto& labelmap : state.Labelmaps)
+    {
+      if (labelmaps.insert(labelmap.second.get()).second)
+      {
+        size += labelmap.second->GetMemorySize();
+      }
+    }
+  }
+  return size;
 }
 
 //---------------------------------------------------------------------------

@@ -28,6 +28,7 @@
 // STD includes
 #include <deque>
 #include <map>
+#include <memory>
 #include <vector>
 
 #include "vtkSegmentationCoreExport.h"
@@ -85,6 +86,11 @@ public:
   /// Get the current number of states.
   int GetNumberOfStates();
 
+  /// Memory used by the binary labelmaps of the stored states, in bytes.
+  /// Labelmaps are stored as runs of equal voxels, not as copies: the memory depends on the surface of the segments and
+  /// not on the size of the labelmap, so that large labelmaps can be edited with undo.
+  size_t GetLabelmapMemorySize();
+
 protected:
   /// Callback function called when the segmentation has been modified.
   /// It clears all states that are more recent than the last restored state.
@@ -105,9 +111,14 @@ protected:
 
   typedef std::map<std::string, vtkSmartPointer<vtkSegment>> SegmentsMap;
 
+  /// Binary labelmap stored as runs of equal voxels (defined in the implementation)
+  class CompressedLabelmap;
+  typedef std::map<std::string, std::shared_ptr<CompressedLabelmap>> LabelmapsMap;
+
   struct SegmentationState
   {
-    SegmentsMap Segments;
+    SegmentsMap Segments;   // without the labelmaps that are in Labelmaps
+    LabelmapsMap Labelmaps; // binary labelmap by segment ID, shared by the segments (and states) that have the same
     std::vector<std::string> SegmentIds; // order of segments
   };
 

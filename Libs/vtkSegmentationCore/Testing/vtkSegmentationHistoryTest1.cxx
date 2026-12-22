@@ -29,7 +29,10 @@
 #include <vtkVersion.h>
 
 // STD includes
+#include <algorithm>
+#include <cstring>
 #include <iostream>
+#include <string>
 
 // Get CHECK_INT from vtkAddonTestingMacros.h to avoid dependency on vtkAddon
 namespace
@@ -84,6 +87,99 @@ int GetVoxelCount(vtkImageData* labelmap, int labelValue)
   accumulate->IgnoreZeroOn();
   accumulate->Update();
   return accumulate->GetVoxelCount();
+}
+
+//----------------------------------------------------------------------------
+bool IsSameLabelmap(vtkOrientedImageData* labelmap, vtkOrientedImageData* expected)
+{
+  if (!labelmap || labelmap->GetScalarType() != expected->GetScalarType() || labelmap->GetNumberOfPoints() != expected->GetNumberOfPoints())
+  {
+    return false;
+  }
+  vtkNew<vtkMatrix4x4> matrix;
+  vtkNew<vtkMatrix4x4> expectedMatrix;
+  labelmap->GetImageToWorldMatrix(matrix);
+  expected->GetImageToWorldMatrix(expectedMatrix);
+  return std::equal(labelmap->GetExtent(), labelmap->GetExtent() + 6, expected->GetExtent()) //
+         && std::equal(matrix->GetData(), matrix->GetData() + 16, expectedMatrix->GetData()) //
+         && std::memcmp(labelmap->GetScalarPointer(), expected->GetScalarPointer(), expected->GetNumberOfPoints() * expected->GetScalarSize()) == 0;
+}
+
+//----------------------------------------------------------------------------
+// Undo and redo restore exactly the labelmap (voxels, type, geometry), segments that shared it share it again,
+// and the states of a labelmap that is mostly background are much smaller than the labelmap.
+int TestStoredLabelmap(int scalarType, bool noise)
+{
+  const std::string labelmapName = vtkSegmentationConverter::GetBinaryLabelmapRepresentationName();
+  const int labels[3] = { 1, 2, scalarType == VTK_UNSIGNED_CHAR ? 255 : scalarType == VTK_SHORT ? 32767 : 1000000 };
+
+  vtkNew<vtkOrientedImageData> labelmap;
+  labelmap->SetExtent(-7, 122, 3, 99, 20, 80);
+  labelmap->AllocateScalars(scalarType, 1);
+  vtkNew<vtkMatrix4x4> imageToWorld;
+  imageToWorld->SetElement(0, 0, -0.5);
+  imageToWorld->SetElement(1, 1, 0.25);
+  imageToWorld->SetElement(2, 2, 3.0);
+  imageToWorld->SetElement(0, 3, 12.0);
+  labelmap->SetImageToWorldMatrix(imageToWorld);
+  unsigned int random = 12345;
+  for (int k = 20; k <= 80; ++k)
+  {
+    for (int j = 3; j <= 99; ++j)
+    {
+      for (int i = -7; i <= 122; ++i)
+      {
+        random = random * 1103515245u + 12345u;
+        const bool inside = (i > 10 && i < 30 && j > 20 && j < 40 && k > 30 && k < 45) || i == 122;
+        const int label = noise ? labels[(random >> 16) % 3] * static_cast<int>((random >> 20) % 2) : (inside ? labels[k % 3] : 0);
+        labelmap->SetScalarComponentFromDouble(i, j, k, 0, label);
+      }
+    }
+  }
+
+  vtkNew<vtkSegmentation> segmentation;
+  segmentation->SetSourceRepresentationName(labelmapName);
+  vtkSmartPointer<vtkSegment> segments[3];
+  for (int index = 0; index < 3; ++index)
+  {
+    segments[index] = vtkSmartPointer<vtkSegment>::New();
+    segments[index]->SetLabelValue(labels[index]);
+    segments[index]->AddRepresentation(labelmapName, labelmap);
+    CHECK_INT(segmentation->AddSegment(segments[index], "Segment_" + std::to_string(index)), true);
+  }
+  vtkNew<vtkSegmentationHistory> history;
+  history->SetSegmentation(segmentation);
+
+  vtkNew<vtkOrientedImageData> original;
+  original->DeepCopy(labelmap);
+  history->SaveState();
+  const double labelmapSize = static_cast<double>(labelmap->GetNumberOfPoints()) * labelmap->GetScalarSize();
+  const double limit = noise ? 1.01 : 0.1;
+  if (history->GetLabelmapMemorySize() > limit * labelmapSize)
+  {
+    std::cerr << "Line " << __LINE__ << " - a state takes " << history->GetLabelmapMemorySize() << " bytes, labelmap " << labelmapSize << std::endl;
+    return EXIT_FAILURE;
+  }
+
+  labelmap->SetScalarComponentFromDouble(50, 50, 50, 0, labels[2]);
+  labelmap->Modified();
+  vtkNew<vtkOrientedImageData> modified;
+  modified->DeepCopy(labelmap);
+
+  for (int repeat = 0; repeat < 2; ++repeat)
+  {
+    CHECK_INT(history->RestorePreviousState(), true);
+    vtkOrientedImageData* undone = vtkOrientedImageData::SafeDownCast(segments[0]->GetRepresentation(labelmapName));
+    CHECK_INT(IsSameLabelmap(undone, original), true);
+    CHECK_INT(segments[1]->GetRepresentation(labelmapName) == undone, true);
+    CHECK_INT(segments[2]->GetRepresentation(labelmapName) == undone, true);
+    // A change of the restored labelmap must not change the stored state
+    CHECK_INT(history->RestoreNextState(), true);
+    vtkOrientedImageData* redone = vtkOrientedImageData::SafeDownCast(segments[2]->GetRepresentation(labelmapName));
+    CHECK_INT(IsSameLabelmap(redone, modified), true);
+    redone->GetPointData()->GetScalars()->Fill(labels[1]);
+  }
+  return EXIT_SUCCESS;
 }
 
 //----------------------------------------------------------------------------
@@ -239,6 +335,12 @@ int vtkSegmentationHistoryTest1(int vtkNotUsed(argc), char* vtkNotUsed(argv)[])
   history->RestorePreviousState();
   // restoring previous state saves the current modified state
   CHECK_INT(history->GetNumberOfStates(), 3);
+
+  for (int scalarType : { VTK_UNSIGNED_CHAR, VTK_SHORT, VTK_INT })
+  {
+    CHECK_INT(TestStoredLabelmap(scalarType, false), EXIT_SUCCESS);
+    CHECK_INT(TestStoredLabelmap(scalarType, true), EXIT_SUCCESS);
+  }
 
   std::cout << "Segmentation history test 1 passed." << std::endl;
   return EXIT_SUCCESS;
