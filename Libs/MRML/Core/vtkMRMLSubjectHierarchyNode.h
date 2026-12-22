@@ -373,6 +373,10 @@ public:
   /// they are removed automatically when the parent item of the virtual branch is removed)
   bool IsItemVirtualBranchParent(vtkIdType itemID);
 
+  /// Determine whether the removal of an item is in progress. In SubjectHierarchyItemAboutToBeRemovedEvent it tells if an
+  /// item in a virtual branch is removed on its own, or because the parent of the branch is removed with all its content.
+  bool IsItemBeingRemoved(vtkIdType itemID);
+
   /// Get attribute value for a item from an upper level in the subject hierarchy
   /// \param attributeName Name of the requested attribute
   /// \param level Level of the ancestor item we look for the attribute in

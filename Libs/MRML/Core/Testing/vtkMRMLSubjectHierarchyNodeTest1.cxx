@@ -17,7 +17,30 @@
 #include "vtkMRMLCoreTestingMacros.h"
 #include "vtkMRMLModelNode.h"
 #include "vtkMRMLScene.h"
+#include "vtkMRMLSubjectHierarchyConstants.h"
 #include "vtkMRMLSubjectHierarchyNode.h"
+
+// VTK includes
+#include <vtkCallbackCommand.h>
+
+// STD includes
+#include <algorithm>
+#include <vector>
+
+// Items about to be removed, with the state of their parent
+struct RemovedItems
+{
+  std::vector<vtkIdType> ItemIDs;
+  std::vector<bool> ParentsBeingRemoved;
+
+  static void Callback(vtkObject* caller, unsigned long, void* clientData, void* callData)
+  {
+    vtkMRMLSubjectHierarchyNode* shNode = vtkMRMLSubjectHierarchyNode::SafeDownCast(caller);
+    RemovedItems* self = static_cast<RemovedItems*>(clientData);
+    self->ItemIDs.push_back(*static_cast<vtkIdType*>(callData));
+    self->ParentsBeingRemoved.push_back(shNode->IsItemBeingRemoved(shNode->GetItemParent(self->ItemIDs.back())));
+  }
+};
 
 int vtkMRMLSubjectHierarchyNodeTest1(int, char*[])
 {
@@ -114,6 +137,40 @@ int vtkMRMLSubjectHierarchyNodeTest1(int, char*[])
   CHECK_BOOL(std::find(atts.begin(), atts.end(), "asd") != atts.end(), true);
   CHECK_BOOL(std::find(atts.begin(), atts.end(), "zxcv") != atts.end(), true);
   CHECK_BOOL(std::find(atts.begin(), atts.end(), "qwer") != atts.end(), true);
+
+  // Test the state of the parent of a virtual branch when items are removed
+  /////////////////////////
+
+  vtkNew<vtkMRMLModelNode> branchNode;
+  scene->AddNode(branchNode);
+  vtkIdType branchId = shNode->CreateItem(shNode->GetSceneItemID(), branchNode, "test");
+  shNode->SetItemAttribute(branchId, vtkMRMLSubjectHierarchyConstants::GetSubjectHierarchyVirtualBranchAttributeName(), "1");
+  vtkIdType leafId1 = shNode->CreateHierarchyItem(branchId, "leaf1", "test");
+  vtkIdType leafId2 = shNode->CreateHierarchyItem(branchId, "leaf2", "test");
+  CHECK_BOOL(shNode->IsItemBeingRemoved(branchId), false);
+  CHECK_BOOL(shNode->IsItemBeingRemoved(vtkMRMLSubjectHierarchyNode::GetInvalidItemID()), false);
+
+  RemovedItems removed;
+  vtkNew<vtkCallbackCommand> callback;
+  callback->SetCallback(RemovedItems::Callback);
+  callback->SetClientData(&removed);
+  shNode->AddObserver(vtkMRMLSubjectHierarchyNode::SubjectHierarchyItemAboutToBeRemovedEvent, callback);
+
+  // An item removed on its own
+  shNode->RemoveItem(leafId1);
+  CHECK_INT(removed.ItemIDs.size(), 1);
+  CHECK_BOOL(removed.ItemIDs[0] == leafId1, true);
+  CHECK_BOOL(removed.ParentsBeingRemoved[0], false);
+  CHECK_BOOL(shNode->IsItemBeingRemoved(branchId), false);
+
+  // An item removed because its parent is removed
+  shNode->RemoveItem(branchId, false, false);
+  CHECK_INT(removed.ItemIDs.size(), 3);
+  CHECK_BOOL(removed.ItemIDs[1] == leafId2, true);
+  CHECK_BOOL(removed.ParentsBeingRemoved[1], true);
+  CHECK_BOOL(removed.ItemIDs[2] == branchId, true);
+  CHECK_BOOL(removed.ParentsBeingRemoved[2], false);
+  shNode->RemoveObserver(callback);
 
   return EXIT_SUCCESS;
 }

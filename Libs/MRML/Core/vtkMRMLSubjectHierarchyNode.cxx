@@ -166,6 +166,8 @@ public:
   /// Items in virtual branches are invalid without the parent item, as they represent the item's data node's content, so
   /// they are removed automatically when the parent item of the virtual branch is removed
   bool IsVirtualBranchParent();
+  /// True from before its virtual branch and itself are removed
+  bool RemovalInProgress{ false };
   /// Find child by ID
   /// \param itemID ID to find
   /// \param recursive Flag whether to find only direct children (false) or in the whole branch (true). True by default
@@ -1116,6 +1118,8 @@ bool vtkSubjectHierarchyItem::RemoveChild(vtkSubjectHierarchyItem* item)
   // Prevent deletion of the item from memory until the events are processed
   vtkSmartPointer<vtkSubjectHierarchyItem> removedItem = (*childIt);
 
+  removedItem->RemovalInProgress = true;
+
   // If child is a virtual branch (meaning that its children are invalid without the item,
   // as they represent the item's data node's content), then remove virtual branch
   if (removedItem->IsVirtualBranchParent())
@@ -1163,6 +1167,8 @@ bool vtkSubjectHierarchyItem::RemoveChild(vtkIdType itemID)
 
   // Prevent deletion of the item from memory until the events are processed
   vtkSmartPointer<vtkSubjectHierarchyItem> removedItem = (*childIt);
+
+  removedItem->RemovalInProgress = true;
 
   // If child is a virtual branch (meaning that its children are invalid without the item,
   // as they represent the item's data node's content), then remove virtual branch
@@ -3312,6 +3318,13 @@ bool vtkMRMLSubjectHierarchyNode::IsItemVirtualBranchParent(vtkIdType itemID)
   }
 
   return item->IsVirtualBranchParent();
+}
+
+//----------------------------------------------------------------------------
+bool vtkMRMLSubjectHierarchyNode::IsItemBeingRemoved(vtkIdType itemID)
+{
+  vtkSubjectHierarchyItem* item = (itemID ? this->Internal->FindItemByID(itemID) : nullptr);
+  return item && item->RemovalInProgress;
 }
 
 //---------------------------------------------------------------------------

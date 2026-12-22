@@ -248,6 +248,7 @@ simple_test( vtkMRMLVolumeSequenceStorageNodeNiftiTest
   DATA{${INPUT}/hfpef_cine_3dt.nii.gz}
 )
 simple_test( vtkMRMLSequenceNodeAttributesTest ${TEMP})
+simple_test( vtkMRMLSubjectHierarchyNodeTest1 )
 simple_test( vtkMRMLTransformSequenceStorageNodeNiftiTest ${TEMP})
 simple_test( vtkMRMLTransformSequenceStorageNodeNrrdTest ${TEMP})
 simple_test( vtkMRMLVolumeDisplayNodeTest1 )

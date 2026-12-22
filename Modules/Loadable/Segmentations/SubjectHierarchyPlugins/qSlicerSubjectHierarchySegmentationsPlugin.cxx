@@ -967,6 +967,11 @@ void qSlicerSubjectHierarchySegmentationsPlugin::onSubjectHierarchyItemAboutToBe
     {
       return;
     }
+    if (shNode->IsItemBeingRemoved(parentItemID))
+    {
+      // The whole segmentation is removed: erasing its segments one by one is not needed (it is slow in a large labelmap)
+      return;
+    }
     vtkMRMLSegmentationNode* segmentationNode = vtkMRMLSegmentationNode::SafeDownCast(shNode->GetItemDataNode(parentItemID));
     if (segmentationNode && segmentationNode->GetSegmentation()->GetSegment(segmentId))
     {
