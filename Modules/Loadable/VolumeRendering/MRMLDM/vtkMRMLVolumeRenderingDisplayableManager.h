@@ -82,6 +82,10 @@ public:
   /// @}
 
 public:
+  /// GPU memory size in MB for views whose GPU memory size is 0 (not set).
+  /// 0 (default): the memory the GPU driver reports; GPU volume rendering
+  /// then renders out of core (multi-resolution bricks) only the volumes that
+  /// do not fit in it, or in the largest 3D texture.
   static int DefaultGPUMemorySize;
 
 protected:

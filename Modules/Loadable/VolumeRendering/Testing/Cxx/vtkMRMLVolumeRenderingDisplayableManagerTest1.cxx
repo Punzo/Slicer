@@ -53,6 +53,7 @@
 #include <vtkRenderWindow.h>
 #include <vtkRenderWindowInteractor.h>
 #include <vtkGPUVolumeRayCastMapper.h>
+#include <vtkOpenGLGPUVolumeRayCastMapper.h>
 #include <vtkWindowToImageFilter.h>
 
 // STD includes
@@ -219,7 +220,13 @@ int vtkMRMLVolumeRenderingDisplayableManagerTest1(int argc, char* argv[])
   vtkGPUVolumeRayCastMapper* mapper = vtkGPUVolumeRayCastMapper::SafeDownCast(vrDisplayableManager->GetVolumeMapper(volumeNode.GetPointer()));
   if (mapper)
   {
-    CHECK_INT(mapper->GetMaxMemoryInBytes() / 1024 / 1024, 256);
+    // No GPU memory size set: 0, the memory the GPU driver reports.
+    CHECK_INT(mapper->GetMaxMemoryInBytes(), 0);
+    vtkOpenGLGPUVolumeRayCastMapper* openGLMapper = vtkOpenGLGPUVolumeRayCastMapper::SafeDownCast(mapper);
+    if (openGLMapper)
+    {
+      CHECK_INT(openGLMapper->GetOutOfCoreMode(), vtkOpenGLGPUVolumeRayCastMapper::OutOfCoreAuto);
+    }
     viewNode->SetGPUMemorySize(250);
     CHECK_INT(mapper->GetMaxMemoryInBytes() / 1024 / 1024, 256);
     viewNode->SetGPUMemorySize(1024);
@@ -229,7 +236,7 @@ int vtkMRMLVolumeRenderingDisplayableManagerTest1(int argc, char* argv[])
     viewNode->SetGPUMemorySize(520);
     CHECK_INT(mapper->GetMaxMemoryInBytes() / 1024 / 1024, 640);
     viewNode->SetGPUMemorySize(0);
-    CHECK_INT(mapper->GetMaxMemoryInBytes() / 1024 / 1024, 256);
+    CHECK_INT(mapper->GetMaxMemoryInBytes(), 0);
     viewNode->SetGPUMemorySize(2048);
     CHECK_INT(mapper->GetMaxMemoryInBytes() / 1024 / 1024, 2048);
     viewNode->SetGPUMemorySize(4096);

@@ -30,6 +30,7 @@
 
 // MRML includes
 #include <vtkMRMLClipNode.h>
+#include "vtkMRMLDisplayableManagerGroup.h"
 #include "vtkMRMLMarkupsROINode.h"
 #include "vtkMRMLFolderDisplayNode.h"
 #include "vtkMRMLScene.h"
@@ -76,6 +77,7 @@
 #include <vtkPointData.h>
 #include <vtkRenderWindow.h>
 #include <vtkRenderWindowInteractor.h>
+#include <vtkWeakPointer.h>
 #include <vtkRenderer.h>
 #include <vtkSSAOPass.h>
 #include <vtkVersion.h> // must precede reference to VTK_MAJOR_VERSION
@@ -87,6 +89,9 @@
 #include <vtkTrivialProducer.h>   //TODO: Used for workaround. Remove when fixed
 #include <vtkPiecewiseFunction.h> //TODO: Used for workaround. Remove when fixed
 
+// STD includes
+#include <chrono>
+
 // Register VTK object factory overrides
 #include <vtkAutoInit.h>
 VTK_MODULE_INIT(vtkRenderingContextOpenGL2);
@@ -96,7 +101,7 @@ VTK_MODULE_INIT(vtkRenderingVolumeOpenGL2);
 vtkStandardNewMacro(vtkMRMLVolumeRenderingDisplayableManager);
 
 //---------------------------------------------------------------------------
-int vtkMRMLVolumeRenderingDisplayableManager::DefaultGPUMemorySize = 256;
+int vtkMRMLVolumeRenderingDisplayableManager::DefaultGPUMemorySize = 0;
 
 #if defined(__APPLE__)
 // Maximum 3D texture size is 2048 on current systems.
@@ -347,6 +352,20 @@ public:
   /// Last picked volume rendering display node ID
   std::string PickedNodeID;
 
+  /// Out-of-core rendering of volumes larger than the GPU memory draws coarse
+  /// bricks first and asks for more renders while it refines them. While the
+  /// brick tree is built in the background, nothing changes on screen until
+  /// it is done, so renders are requested every OutOfCoreBuildPollMs instead
+  /// of at the view's frame rate, which would take CPU time from the build.
+  vtkNew<vtkCallbackCommand> OutOfCoreRefinementCallback;
+  static void OnOutOfCoreRefinement(vtkObject* caller, unsigned long eid, void* clientData, void* callData);
+  static constexpr unsigned long OutOfCoreBuildPollMs = 100;
+  vtkWeakPointer<vtkRenderWindowInteractor> OutOfCoreTimerInteractor;
+  int OutOfCoreTimerId = 0;
+  unsigned long OutOfCoreTimerObserverTag = 0;
+  std::chrono::steady_clock::time_point OutOfCoreTimerStart;
+  void StopOutOfCoreTimer();
+
 private:
   /// Multi-volume actor using a common mapper for rendering the multiple volumes
   vtkSmartPointer<vtkMultiVolume> MultiVolumeActor;
@@ -370,6 +389,9 @@ vtkMRMLVolumeRenderingDisplayableManager::vtkInternal::vtkInternal(vtkMRMLVolume
   , Interaction(0)
   , PickedNodeID("")
 {
+  this->OutOfCoreRefinementCallback->SetClientData(this);
+  this->OutOfCoreRefinementCallback->SetCallback(&vtkInternal::OnOutOfCoreRefinement);
+
   this->MultiVolumeActor = vtkSmartPointer<vtkMultiVolume>::New();
   this->MultiVolumeMapper = vtkSmartPointer<vtkGPUVolumeRayCastMapper>::New();
   this->MultiVolumeDummyImage = vtkSmartPointer<vtkImageData>::New();
@@ -415,6 +437,7 @@ vtkMRMLVolumeRenderingDisplayableManager::vtkInternal::vtkInternal(vtkMRMLVolume
 //---------------------------------------------------------------------------
 vtkMRMLVolumeRenderingDisplayableManager::vtkInternal::~vtkInternal()
 {
+  this->StopOutOfCoreTimer();
   this->ClearDisplayableNodes();
 
   // Clean up the volume rendering window level widget
@@ -680,6 +703,7 @@ void vtkMRMLVolumeRenderingDisplayableManager::vtkInternal::AddDisplayNode(vtkMR
   {
     PipelineGPU* pipelineGpu = new PipelineGPU();
     pipelineGpu->DisplayNode = displayNode;
+    pipelineGpu->RayCastMapperGPU->AddObserver(vtkCommand::UpdateDataEvent, this->OutOfCoreRefinementCallback);
     // Set volume to the mapper
     // Reconnection is expensive operation, therefore only do it if needed
     if (pipelineGpu->RayCastMapperGPU->GetInputConnection(0, 0) != volumeNode->GetImageDataConnection())
@@ -1124,7 +1148,19 @@ void vtkMRMLVolumeRenderingDisplayableManager::vtkInternal::UpdateDisplayNodePip
   }
 
   // Set volume visibility, return if hidden
+  const bool wasVisible = pipeline->VolumeActor->GetVisibility();
   pipeline->VolumeActor->SetVisibility(displayNodeVisible);
+  if (wasVisible && !displayNodeVisible)
+  {
+    // The bricks of a hidden volume are removed from the GPU, since all the
+    // volumes rendered out of core share its memory. The coarse levels stay in
+    // the RAM; if they did not fit in it, showing the volume tries again.
+    vtkOpenGLGPUVolumeRayCastMapper* mapper = vtkOpenGLGPUVolumeRayCastMapper::SafeDownCast(this->GetVolumeMapper(displayNode));
+    if (mapper && mapper->GetOutOfCoreActive())
+    {
+      mapper->ReleaseGraphicsResources(this->External->GetRenderer()->GetRenderWindow());
+    }
+  }
   // Workaround for lack of support for Visibility flag in vtkMultiVolume's vtkVolume members
   // TODO: Remove when https://gitlab.kitware.com/vtk/vtk/issues/17302 is fixed in VTK
   if (displayNode->IsA("vtkMRMLMultiVolumeRenderingDisplayNode"))
@@ -1252,6 +1288,14 @@ void vtkMRMLVolumeRenderingDisplayableManager::vtkInternal::UpdateDisplayNodePip
 
     gpuMapper->SetSampleDistance(gpuDisplayNode->GetSampleDistance());
     gpuMapper->SetMaxMemoryInBytes(this->GetMaxMemoryInBytes(gpuDisplayNode));
+    if (openGLMapper)
+    {
+      // Volumes that do not fit in the GPU memory size of the view (or in the
+      // largest 3D texture) are rendered out of core: bricks at the resolution
+      // the screen shows, refined over a few renders, instead of re-uploading
+      // the whole volume every frame.
+      openGLMapper->SetOutOfCoreMode(vtkOpenGLGPUVolumeRayCastMapper::OutOfCoreAuto);
+    }
 
     // Make sure the correct mapper is set to the volume
     pipeline->VolumeActor->SetMapper(mapper);
@@ -1445,6 +1489,87 @@ double vtkMRMLVolumeRenderingDisplayableManager::vtkInternal::GetFramerate()
 }
 
 //---------------------------------------------------------------------------
+void vtkMRMLVolumeRenderingDisplayableManager::vtkInternal::OnOutOfCoreRefinement(vtkObject* caller, unsigned long eid, void* clientData, void* callData)
+{
+  vtkInternal* self = static_cast<vtkInternal*>(clientData);
+  vtkMRMLDisplayableManagerGroup* group = self->External->GetMRMLDisplayableManagerGroup();
+
+  if (eid == vtkCommand::TimerEvent)
+  {
+    // Interactor timers are shared: only react to ours.
+    const int* timerId = static_cast<const int*>(callData);
+    if (!timerId || *timerId != self->OutOfCoreTimerId)
+    {
+      return;
+    }
+    self->StopOutOfCoreTimer();
+    if (group)
+    {
+      group->RequestRender();
+    }
+    return;
+  }
+
+  // vtkCommand::UpdateDataEvent from a mapper, during the render: only
+  // schedule another render (the view renders it from its event loop).
+  // RequestRender() of the displayable manager could update the pipelines
+  // from MRML in the middle of the render.
+  vtkOpenGLGPUVolumeRayCastMapper* mapper = vtkOpenGLGPUVolumeRayCastMapper::SafeDownCast(caller);
+  vtkRenderWindowInteractor* interactor = self->External->GetInteractor();
+  if (mapper && mapper->GetOutOfCoreBuilding() && interactor && interactor->GetEnabled())
+  {
+    // A disabled interactor does not deliver timer events: a timer that is
+    // long overdue is lost, schedule a new one.
+    if (self->OutOfCoreTimerId != 0 &&
+        std::chrono::steady_clock::now() - self->OutOfCoreTimerStart > std::chrono::milliseconds(10 * OutOfCoreBuildPollMs))
+    {
+      self->StopOutOfCoreTimer();
+    }
+    if (self->OutOfCoreTimerId == 0)
+    {
+      self->OutOfCoreTimerStart = std::chrono::steady_clock::now();
+      self->OutOfCoreTimerInteractor = interactor;
+      self->OutOfCoreTimerObserverTag = interactor->AddObserver(vtkCommand::TimerEvent, self->OutOfCoreRefinementCallback);
+      self->OutOfCoreTimerId = interactor->CreateOneShotTimer(OutOfCoreBuildPollMs);
+      if (self->OutOfCoreTimerId != 0)
+      {
+        return;
+      }
+      // No timer support: fall back to rendering again right away.
+      self->StopOutOfCoreTimer();
+    }
+    else
+    {
+      return; // a render is already scheduled
+    }
+  }
+  if (group)
+  {
+    group->RequestRender();
+  }
+}
+
+//---------------------------------------------------------------------------
+void vtkMRMLVolumeRenderingDisplayableManager::vtkInternal::StopOutOfCoreTimer()
+{
+  vtkRenderWindowInteractor* interactor = this->OutOfCoreTimerInteractor;
+  if (interactor)
+  {
+    if (this->OutOfCoreTimerId != 0)
+    {
+      interactor->DestroyTimer(this->OutOfCoreTimerId);
+    }
+    if (this->OutOfCoreTimerObserverTag != 0)
+    {
+      interactor->RemoveObserver(this->OutOfCoreTimerObserverTag);
+    }
+  }
+  this->OutOfCoreTimerInteractor = nullptr;
+  this->OutOfCoreTimerId = 0;
+  this->OutOfCoreTimerObserverTag = 0;
+}
+
+//---------------------------------------------------------------------------
 vtkIdType vtkMRMLVolumeRenderingDisplayableManager::vtkInternal::GetMaxMemoryInBytes(vtkMRMLVolumeRenderingDisplayNode* displayNode)
 {
   vtkMRMLViewNode* viewNode = this->External->GetMRMLViewNode();
@@ -1457,6 +1582,11 @@ vtkIdType vtkMRMLVolumeRenderingDisplayableManager::vtkInternal::GetMaxMemoryInB
   if (viewNode && viewNode->GetGPUMemorySize() > 0)
   {
     gpuMemorySizeMB = viewNode->GetGPUMemorySize();
+  }
+  if (gpuMemorySizeMB <= 0)
+  {
+    // vtkOpenGLGPUVolumeRayCastMapper: 0 is the memory the driver reports.
+    return 0;
   }
 
   // Special case: for GPU volume raycast mapper, round up to nearest 128MB
