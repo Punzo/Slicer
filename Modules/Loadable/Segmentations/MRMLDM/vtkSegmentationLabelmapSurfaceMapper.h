@@ -89,9 +89,9 @@ public:
   /// Larger values preserve more details, but need more GPU memory: 8 bytes per voxel (distance, segment, and the other
   /// segment and its share near surfaces between segments), and 17 bytes more while the distance field is computed.
   /// The memory does not depend on the number of segments or on their opacities.
-  /// A downsampled voxel is shown if any of its labelmap voxels is shown, which is checked in at most 4 voxels along
-  /// each axis: if the downsampling factor is above 4 along an axis (labelmap larger than about 1300^3 voxels at the
-  /// default limit), the block is sampled at evenly spaced voxels and small structures between them may be missed.
+  /// The labelmap itself is not uploaded, only its labels in the voxels of the distance field (up to 4 bytes per voxel),
+  /// so that a labelmap can be larger than the memory of the graphics card.
+  /// A downsampled voxel is shown if any of its labelmap voxels is shown: small structures do not disappear.
   vtkSetClampMacro(MaximumNumberOfVoxels, vtkIdType, 4096, VTK_ID_MAX);
   vtkGetMacro(MaximumNumberOfVoxels, vtkIdType);
 

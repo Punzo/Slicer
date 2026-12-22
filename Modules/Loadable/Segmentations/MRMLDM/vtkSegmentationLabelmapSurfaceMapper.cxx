@@ -49,6 +49,7 @@
 #include <vtkPropCollection.h>
 #include <vtkProperty.h>
 #include <vtkWeakPointer.h>
+#include <vtkSMPTools.h>
 #include <vtkShaderProgram.h>
 #include <vtkSmartPointer.h>
 #include <vtkTextureObject.h>
@@ -98,7 +99,6 @@ const char* LabelFS = R"(
 uniform sampler3D labelTexture;
 uniform sampler2D paletteTexture;
 uniform vec3 labelDimensions;
-uniform vec3 downsampling;
 uniform int padding;
 uniform int paletteSize;
 uniform float labelScale;
@@ -110,41 +110,19 @@ bool isShownLabel(int label)
   }
   return texelFetch(paletteTexture, ivec2(label % 256, label / 256), 0).a > 0.0;
 }
-// A downsampled voxel is shown if any of the labelmap voxels in it is shown (so that small or thin painted regions,
-// for example in a single slice, do not disappear).
-// At most 4 labelmap voxels are checked along each axis: all of them if the downsampling factor is at most 4,
-// evenly spaced samples (so some voxels may be missed) if it is larger.
-bool isShownVoxel(ivec3 voxel)
+// Label of the shown segment in a voxel of the grid (0 if there is none). The label texture has the voxels of the grid,
+// without its padding: a labelmap that is larger than the grid is reduced before the upload (see ReduceLabels).
+int shownLabelAt(ivec3 voxel)
 {
-  ivec3 labelSize = ivec3(labelDimensions + vec3(0.5));
-  ivec3 factor = ivec3(downsampling + vec3(0.5));
-  ivec3 stride = (factor + ivec3(3)) / 4;
-  ivec3 labelVoxel = (voxel - ivec3(padding)) * factor;
-  if (any(lessThan(voxel, ivec3(padding))) || any(greaterThanEqual(labelVoxel, labelSize)))
+  ivec3 labelVoxel = voxel - ivec3(padding);
+  if (any(lessThan(labelVoxel, ivec3(0))) || any(greaterThanEqual(labelVoxel, ivec3(labelDimensions + vec3(0.5)))))
   {
-    return false;
+    return 0;
   }
-  for (int k = 0; k < 4; k++)
-  {
-    for (int j = 0; j < 4; j++)
-    {
-      for (int i = 0; i < 4; i++)
-      {
-        ivec3 offset = ivec3(i, j, k) * stride;
-        if (any(greaterThanEqual(offset, factor)))
-        {
-          continue;
-        }
-        ivec3 labelSample = min(labelVoxel + offset, labelSize - ivec3(1));
-        if (isShownLabel(int(texelFetch(labelTexture, labelSample, 0).r * labelScale + 0.5)))
-        {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
+  int label = int(texelFetch(labelTexture, labelVoxel, 0).r * labelScale + 0.5);
+  return isShownLabel(label) ? label : 0;
 }
+bool isShownVoxel(ivec3 voxel) { return shownLabelAt(voxel) > 0; }
 )";
 
 // Mask of the voxels that are inside the surface: voxels of shown segments, and voxels of gaps between them that are
@@ -366,52 +344,6 @@ void main()
 }
 )";
 
-// Label of the shown segment in a voxel of the grid
-const char* ShownLabelFS = R"(
-// Label of the shown segment in a voxel of the grid (0 if there is none): that of the labelmap voxel at its center or,
-// in a downsampled grid (if wholeBlock is true), of the first of the labelmap voxels that isShownVoxel samples.
-int shownLabelAt(ivec3 voxel, bool wholeBlock)
-{
-  ivec3 labelSize = ivec3(labelDimensions + vec3(0.5));
-  ivec3 factor = ivec3(downsampling + vec3(0.5));
-  ivec3 labelVoxel = (voxel - ivec3(padding)) * factor;
-  if (any(lessThan(voxel, ivec3(padding))) || any(greaterThanEqual(labelVoxel, labelSize)))
-  {
-    return 0;
-  }
-  int label = int(texelFetch(labelTexture, min(labelVoxel + factor / 2, labelSize - ivec3(1)), 0).r * labelScale + 0.5);
-  if (isShownLabel(label))
-  {
-    return label;
-  }
-  if (!wholeBlock || factor == ivec3(1))
-  {
-    return 0;
-  }
-  ivec3 stride = (factor + ivec3(3)) / 4;
-  for (int k = 0; k < 4; k++)
-  {
-    for (int j = 0; j < 4; j++)
-    {
-      for (int i = 0; i < 4; i++)
-      {
-        ivec3 offset = ivec3(i, j, k) * stride;
-        if (any(greaterThanEqual(offset, factor)))
-        {
-          continue;
-        }
-        label = int(texelFetch(labelTexture, min(labelVoxel + offset, labelSize - ivec3(1)), 0).r * labelScale + 0.5);
-        if (isShownLabel(label))
-        {
-          return label;
-        }
-      }
-    }
-  }
-  return 0;
-}
-)";
-
 // Segment of each voxel of the grid: the label of the shown segment that the voxel is in, or of the nearest shown
 // segment if it is in none (the surface is not exactly where the segments end: smoothing moves it, and fills narrow gaps
 // between segments). The ray casting shader finds the segment at a point from these labels, so the colors and opacities
@@ -422,7 +354,7 @@ uniform mat3 gridToPhysical;
 void main()
 {
   ivec3 center = currentVoxel();
-  int label = shownLabelAt(center, true);
+  int label = shownLabelAt(center);
   if (label == 0)
   {
     // Not in a shown segment: the nearest one (in physical distance), up to two voxels away
@@ -433,7 +365,7 @@ void main()
       {
         for (int dx = -2; dx <= 2; dx++)
         {
-          int neighborLabel = shownLabelAt(center + ivec3(dx, dy, dz), false);
+          int neighborLabel = shownLabelAt(center + ivec3(dx, dy, dz));
           if (neighborLabel > 0)
           {
             float neighborDistance = length(gridToPhysical * vec3(float(dx), float(dy), float(dz)));
@@ -577,7 +509,7 @@ void main()
   {
     vec2 ownBytes = texelFetch(segmentTexture, center, 0).rg;
     int ownLabel = int(ownBytes.r * 255.0 + 0.5) + 256 * int(ownBytes.g * 255.0 + 0.5);
-    if (ownLabel > 0 && shownLabelAt(center, true) == ownLabel)
+    if (ownLabel > 0 && shownLabelAt(center) == ownLabel)
     {
       bool sticksOut = false;
       for (int dz = -1; dz <= 1 && !sticksOut; dz++)
@@ -1803,40 +1735,104 @@ const LabelExtents* GetLabelExtents(vtkImageData* image)
 }
 
 //----------------------------------------------------------------------------
+// Labels of the shown segments in the region of the labelmap that is shown, one for each block of factor[0] x factor[1] x
+// factor[2] voxels of the labelmap (the voxels themselves if the factors are 1). The label of a block is that of the
+// voxel at its center or, if that is not in a shown segment, of the first voxel of the block that is. All the voxels are
+// checked, so that small or thin segments (for example a source of a few voxels, or a region painted in a single slice)
+// do not disappear, whatever the factors are.
+//
+// Only the blocks are uploaded: the size of the labelmap is limited by the memory of the computer, not by that of the
+// graphics card or by its largest texture.
 template <class T, class OutputType>
-void CopyLabels(vtkImageData* image, const int effectiveExtent[6], std::vector<OutputType>& labels)
+void ReduceLabels(vtkImageData* image, const int extent[6], const int factor[3], const std::vector<unsigned char>& shown, std::vector<OutputType>& labels)
 {
-  size_t numberOfVoxels = 1;
-  for (int axis = 0; axis < 3; ++axis)
-  {
-    numberOfVoxels *= static_cast<size_t>(effectiveExtent[axis * 2 + 1] - effectiveExtent[axis * 2] + 1);
-  }
-  labels.resize(numberOfVoxels);
-  OutputType* output = labels.data();
-  for (int k = effectiveExtent[4]; k <= effectiveExtent[5]; ++k)
-  {
-    for (int j = effectiveExtent[2]; j <= effectiveExtent[3]; ++j)
-    {
-      T* voxel = static_cast<T*>(image->GetScalarPointer(effectiveExtent[0], j, k));
-      for (int i = effectiveExtent[0]; i <= effectiveExtent[1]; ++i, ++voxel, ++output)
-      {
-        *output = *voxel > 0 ? static_cast<OutputType>(*voxel) : 0;
-      }
-    }
-  }
+  const int size[3] = { extent[1] - extent[0] + 1, extent[3] - extent[2] + 1, extent[5] - extent[4] + 1 };
+  const int blocks[3] = { (size[0] + factor[0] - 1) / factor[0], (size[1] + factor[1] - 1) / factor[1], (size[2] + factor[2] - 1) / factor[2] };
+  const size_t sliceSize = static_cast<size_t>(blocks[0]) * blocks[1];
+  labels.assign(sliceSize * blocks[2], OutputType(0));
+  const T* voxels = static_cast<const T*>(image->GetScalarPointer(extent[0], extent[2], extent[4]));
+  vtkIdType increments[3];
+  image->GetIncrements(increments);
+  auto shownLabel = [&shown](T value) -> int
+  { return value > 0 && static_cast<size_t>(value) < shown.size() && shown[static_cast<size_t>(value)] ? static_cast<int>(value) : 0; };
+  vtkSMPTools::For(0,
+                   blocks[2],
+                   [&](vtkIdType firstSlice, vtkIdType lastSlice)
+                   {
+                     for (vtkIdType slice = firstSlice; slice < lastSlice; ++slice)
+                     {
+                       OutputType* output = labels.data() + slice * sliceSize;
+                       const int kStart = static_cast<int>(slice) * factor[2];
+                       const int kEnd = std::min(kStart + factor[2], size[2]);
+                       for (int k = kStart; k < kEnd; ++k)
+                       {
+                         for (int j = 0; j < size[1]; ++j)
+                         {
+                           const T* row = voxels + k * increments[2] + j * increments[1];
+                           OutputType* outputRow = output + static_cast<size_t>(j / factor[1]) * blocks[0];
+                           // Most of a labelmap is background: runs of it are skipped
+                           const int runLength = 64;
+                           for (int runStart = 0; runStart < size[0]; runStart += runLength)
+                           {
+                             const int runEnd = std::min(runStart + runLength, size[0]);
+                             int numberOfLabels = 0;
+                             for (int i = runStart; i < runEnd; ++i)
+                             {
+                               numberOfLabels += (row[i] != 0);
+                             }
+                             if (numberOfLabels == 0)
+                             {
+                               continue;
+                             }
+                             for (int i = runStart; i < runEnd; ++i)
+                             {
+                               if (row[i] != 0 && outputRow[i / factor[0]] == 0)
+                               {
+                                 outputRow[i / factor[0]] = static_cast<OutputType>(shownLabel(row[i]));
+                               }
+                             }
+                           }
+                         }
+                       }
+                       if (factor[0] == 1 && factor[1] == 1 && factor[2] == 1)
+                       {
+                         continue;
+                       }
+                       const int kCenter = std::min(kStart + factor[2] / 2, size[2] - 1);
+                       for (int blockJ = 0; blockJ < blocks[1]; ++blockJ)
+                       {
+                         const T* row = voxels + kCenter * increments[2] + std::min(blockJ * factor[1] + factor[1] / 2, size[1] - 1) * increments[1];
+                         OutputType* outputRow = output + static_cast<size_t>(blockJ) * blocks[0];
+                         for (int blockI = 0; blockI < blocks[0]; ++blockI)
+                         {
+                           if (outputRow[blockI] != 0)
+                           {
+                             const int label = shownLabel(row[std::min(blockI * factor[0] + factor[0] / 2, size[0] - 1)]);
+                             outputRow[blockI] = label > 0 ? static_cast<OutputType>(label) : outputRow[blockI];
+                           }
+                         }
+                       }
+                     }
+                   });
 }
 
 //----------------------------------------------------------------------------
 template <class T>
-void CopyLabelsAs(vtkImageData* image, const int extent[6], bool asFloat, std::vector<unsigned char>& charLabels, std::vector<float>& floatLabels)
+void ReduceLabelsAs(vtkImageData* image,
+                    const int extent[6],
+                    const int factor[3],
+                    const std::vector<unsigned char>& shown,
+                    bool asFloat,
+                    std::vector<unsigned char>& charLabels,
+                    std::vector<float>& floatLabels)
 {
   if (asFloat)
   {
-    CopyLabels<T, float>(image, extent, floatLabels);
+    ReduceLabels<T, float>(image, extent, factor, shown, floatLabels);
   }
   else
   {
-    CopyLabels<T, unsigned char>(image, extent, charLabels);
+    ReduceLabels<T, unsigned char>(image, extent, factor, shown, charLabels);
   }
 }
 
@@ -2098,7 +2094,7 @@ public:
   vtkSmartPointer<vtkOrientedImageData> Labelmap;
   std::map<int, std::array<double, 4>> LabelColors;
 
-  // Labels within the effective extent of the shown labels, prepared on the CPU for upload
+  // Labels of the grid (without padding) within the effective extent of the shown labels, prepared on the CPU for upload
   vtkTimeStamp PrepareTime;
   vtkMTimeType PreparedLabelmapTime{ 0 };
   vtkOrientedImageData* PreparedLabelmap{ nullptr };
@@ -2290,7 +2286,6 @@ bool vtkSegmentationLabelmapSurfaceMapper::vtkInternal::PrepareLabelmap()
   double voxelSizes[3];
   for (int axis = 0; axis < 3; ++axis)
   {
-    this->LabelDimensions[axis] = this->EffectiveExtent[axis * 2 + 1] - this->EffectiveExtent[axis * 2] + 1;
     this->Downsampling[axis] = 1;
     double column[3] = { imageToWorld->GetElement(0, axis), imageToWorld->GetElement(1, axis), imageToWorld->GetElement(2, axis) };
     voxelSizes[axis] = vtkMath::Norm(column);
@@ -2353,14 +2348,19 @@ bool vtkSegmentationLabelmapSurfaceMapper::vtkInternal::PrepareLabelmap()
     int factor = this->Downsampling[axis];
     int alignedStart = static_cast<int>(std::floor(static_cast<double>(this->EffectiveExtent[axis * 2]) / factor)) * factor;
     this->EffectiveExtent[axis * 2] = std::max(alignedStart, labelmapExtent[axis * 2]);
-    this->LabelDimensions[axis] = this->EffectiveExtent[axis * 2 + 1] - this->EffectiveExtent[axis * 2] + 1;
+    this->LabelDimensions[axis] = (this->EffectiveExtent[axis * 2 + 1] - this->EffectiveExtent[axis * 2] + factor) / factor;
   }
-  auto gridDimension = [this](int axis) { return (this->LabelDimensions[axis] + this->Downsampling[axis] - 1) / this->Downsampling[axis] + 2 * this->Padding; };
 
   this->FloatLabels = (labelExtents->MaximumLabel() > 255);
+  std::vector<unsigned char> shown(static_cast<size_t>(*shownLabels.rbegin()) + 1, 0);
+  for (int label : shownLabels)
+  {
+    shown[label] = 1;
+  }
   switch (this->Labelmap->GetScalarType())
   {
-    vtkTemplateMacro(CopyLabelsAs<VTK_TT>(this->Labelmap, this->EffectiveExtent, this->FloatLabels, this->LabelsUnsignedChar, this->LabelsFloat));
+    vtkTemplateMacro(
+      ReduceLabelsAs<VTK_TT>(this->Labelmap, this->EffectiveExtent, this->Downsampling, shown, this->FloatLabels, this->LabelsUnsignedChar, this->LabelsFloat));
   }
 
   // Region of the grid where labels changed
@@ -2369,9 +2369,7 @@ bool vtkSegmentationLabelmapSurfaceMapper::vtkInternal::PrepareLabelmap()
   if (labelsMayChangeInRegion)
   {
     int changedLabels[6] = { VTK_INT_MAX, VTK_INT_MIN, VTK_INT_MAX, VTK_INT_MIN, VTK_INT_MAX, VTK_INT_MIN };
-    int dimensions[3] = { this->EffectiveExtent[1] - this->EffectiveExtent[0] + 1,
-                          this->EffectiveExtent[3] - this->EffectiveExtent[2] + 1,
-                          this->EffectiveExtent[5] - this->EffectiveExtent[4] + 1 };
+    const int* dimensions = this->LabelDimensions;
     size_t index = 0;
     for (int k = 0; k < dimensions[2]; ++k)
     {
@@ -2410,12 +2408,12 @@ bool vtkSegmentationLabelmapSurfaceMapper::vtkInternal::PrepareLabelmap()
     }
     else
     {
-      // label voxel l is in grid voxel l / downsampling + padding
+      // label l of the texture is in grid voxel l + padding
       int changedGrid[6];
       for (int axis = 0; axis < 3; ++axis)
       {
-        changedGrid[axis * 2] = changedLabels[axis * 2] / this->Downsampling[axis] + this->Padding;
-        changedGrid[axis * 2 + 1] = changedLabels[axis * 2 + 1] / this->Downsampling[axis] + this->Padding;
+        changedGrid[axis * 2] = changedLabels[axis * 2] + this->Padding;
+        changedGrid[axis * 2 + 1] = changedLabels[axis * 2 + 1] + this->Padding;
       }
       if (!fullUpdatePending)
       {
@@ -2441,7 +2439,7 @@ bool vtkSegmentationLabelmapSurfaceMapper::vtkInternal::PrepareLabelmap()
 
   for (int axis = 0; axis < 3; ++axis)
   {
-    this->GridDimensions[axis] = gridDimension(axis);
+    this->GridDimensions[axis] = this->LabelDimensions[axis] + 2 * this->Padding;
     // Model coordinates are labelmap IJK coordinates: mc = grid * downsampling + offset
     double offset = this->EffectiveExtent[axis * 2] - this->Padding * this->Downsampling[axis] + (this->Downsampling[axis] - 1) * 0.5;
     this->MCToGridScale[axis] = 1.0 / this->Downsampling[axis];
@@ -2588,7 +2586,6 @@ void vtkSegmentationLabelmapSurfaceMapper::vtkInternal::SetInsideUniforms(vtkSha
   program->SetUniformi("labelTexture", this->LabelTexture->GetTextureUnit());
   program->SetUniformi("paletteTexture", this->PaletteTexture->GetTextureUnit());
   SetUniformVector3(program, "labelDimensions", this->LabelDimensions);
-  SetUniformVector3(program, "downsampling", this->Downsampling);
   program->SetUniformi("padding", this->Padding);
   program->SetUniformi("paletteSize", this->PaletteSize);
   // 8-bit labels are stored in a normalized texture
@@ -2988,7 +2985,7 @@ bool vtkSegmentationLabelmapSurfaceMapper::vtkInternal::ComputeSegments(vtkOpenG
   // voxels two voxels farther, and which voxels are of thin segments one voxel farther (without smoothing, only whether
   // voxels one voxel farther are near a surface between segments): the region is larger than that (see the margin of
   // the inner region in ComputeDistanceField).
-  bool success = this->ReadyQuad(renWin, this->SegmentQuad, std::string(SliceCommonFS) + LabelFS + ShownLabelFS + SegmentFS);
+  bool success = this->ReadyQuad(renWin, this->SegmentQuad, std::string(SliceCommonFS) + LabelFS + SegmentFS);
   if (success)
   {
     vtkShaderProgram* program = this->SegmentQuad->Program;
@@ -3003,7 +3000,7 @@ bool vtkSegmentationLabelmapSurfaceMapper::vtkInternal::ComputeSegments(vtkOpenG
   }
   // Voxels near surfaces between segments, and the shares of the segments there. Same smoothing as that of the distance
   // field (see ComputeDistanceField), up to a standard deviation of one voxel.
-  if (success && (success = this->ReadyQuad(renWin, this->InterfaceQuad, std::string(SliceCommonFS) + LabelFS + ShownLabelFS + InterfaceFS)))
+  if (success && (success = this->ReadyQuad(renWin, this->InterfaceQuad, std::string(SliceCommonFS) + LabelFS + InterfaceFS)))
   {
     vtkShaderProgram* program = this->InterfaceQuad->Program;
     this->LabelTexture->Activate();
@@ -3031,7 +3028,7 @@ bool vtkSegmentationLabelmapSurfaceMapper::vtkInternal::ComputeSegments(vtkOpenG
     this->SegmentTexture->Deactivate();
   }
   // Thin segments, which smoothing would remove
-  if (success && (success = this->ReadyQuad(renWin, this->ThinSegmentQuad, std::string(SliceCommonFS) + LabelFS + ShownLabelFS + ThinSegmentFS)))
+  if (success && (success = this->ReadyQuad(renWin, this->ThinSegmentQuad, std::string(SliceCommonFS) + LabelFS + ThinSegmentFS)))
   {
     vtkShaderProgram* program = this->ThinSegmentQuad->Program;
     this->LabelTexture->Activate();
