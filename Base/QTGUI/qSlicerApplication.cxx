@@ -342,11 +342,6 @@ void qSlicerApplicationPrivate::init()
   this->ErrorLogModel->registerMsgHandler(new ctkErrorLogStreamMessageHandler);
   this->ErrorLogModel->registerMsgHandler(new ctkITKErrorLogMessageHandler);
   this->ErrorLogModel->registerMsgHandler(new ctkVTKErrorLogMessageHandler);
-  // On Windows, we must not register ctkErrorLogFDMessageHandler when building a window-based (non-console)
-  // application because this handler would not let the application to quit when the last window is closed.
-#if !defined(Q_OS_WIN32) || defined(Slicer_BUILD_WIN32_CONSOLE)
-  this->ErrorLogModel->registerMsgHandler(new ctkErrorLogFDMessageHandler);
-#endif
   this->ErrorLogModel->setAllMsgHandlerEnabled(true);
 
   // ctkErrorLogStreamMessageHandler intercepts std::cerr/std::cout, which would prevent
@@ -354,10 +349,14 @@ void qSlicerApplicationPrivate::init()
   // from reaching the terminal. Disable it until after Superclass::init() completes.
   this->ErrorLogModel->setMsgHandlerEnabled(ctkErrorLogStreamMessageHandler::HandlerName, false);
 
+  // On Windows, we must not register ctkErrorLogFDMessageHandler when building a window-based (non-console)
+  // application because this handler would not let the application to quit when the last window is closed.
 #if !defined(Q_OS_WIN32) || defined(Slicer_BUILD_WIN32_CONSOLE)
   // ctkErrorLogFDMessageHandler redirects stdout and stderr to the application log.
-  // It has to be disabled for now, because it would make Python manager initialization hang.
-  this->ErrorLogModel->setMsgHandlerEnabled(ctkErrorLogFDMessageHandler::HandlerName, false);
+  // It is enabled only after Superclass::init(), because it would make Python manager initialization hang.
+  // (It is not enabled and disabled again: disabling it writes an empty line to unblock its thread, which
+  // logs that line as an error if it reads it before it is told to stop.)
+  this->ErrorLogModel->registerMsgHandler(new ctkErrorLogFDMessageHandler);
 #endif
 
   this->Superclass::init();
